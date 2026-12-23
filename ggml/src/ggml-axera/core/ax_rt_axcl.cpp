@@ -29,6 +29,7 @@ struct axcl_state {
     axclrtContext context = nullptr;
     axclrtStream  stream = nullptr;
     std::mutex    mu;
+    std::mutex    stream_mu;
 };
 
 axcl_state & state() {
@@ -146,7 +147,9 @@ bool init() {
 void shutdown() {
     axcl_state & s = state();
     std::lock_guard<std::mutex> lock(s.mu);
-    ensure_thread_context();
+    if (s.context_ready && s.context) {
+        axclrtSetCurrentContext(s.context);
+    }
     if (s.stream_ready) {
         axclrtDestroyStream(s.stream);
         s.stream_ready = false;
@@ -228,8 +231,8 @@ void free(memory * mem) {
     if (!mem) {
         return;
     }
-    if (mem->owned && mem->dev && state().context_ready) {
-        ensure_thread_context();
+    if (mem->owned && mem->dev && state().context_ready && state().context) {
+        axclrtSetCurrentContext(state().context);
         check("axclrtFree", axclrtFree(mem->dev));
     }
     if (mem->owned && mem->host) {
@@ -342,8 +345,8 @@ void destroy(kernel_handle handle) {
     if (!k) {
         return;
     }
-    if (state().context_ready) {
-        ensure_thread_context();
+    if (state().context_ready && state().context) {
+        axclrtSetCurrentContext(state().context);
         if (k->binding) {
             axclrtEngineDestroyIO(k->binding);
         }
@@ -454,18 +457,84 @@ int run_sync(kernel_handle handle, const io_set & io) {
 }
 
 bool async_enabled() {
-    return false;
+    static const bool on = [] {
+        const char * s = std::getenv("GGML_AXERA_SYNC");
+        const char * a = std::getenv("GGML_AXERA_ASYNC");
+        if ((s && *s && std::atoi(s) != 0) || !(a && *a && std::atoi(a) != 0)) {
+            return false;
+        }
+        fprintf(stderr, "axera axcl: NPU async stream batching enabled (GGML_AXERA_ASYNC=1)\n");
+        return true;
+    }();
+    return on;
 }
 
 struct async_batch {
-    kernel_handle handle = nullptr;
+    size_t pending = 0;
 };
 
 async_batch * async_batch_new() { return new async_batch; }
-void async_batch_delete(async_batch * batch) { delete batch; }
-bool async_batch_add(async_batch *, kernel_handle, const char *, const io_set &, const char *) { return false; }
-void async_batch_wait(async_batch *) {}
-size_t async_batch_size(const async_batch *) { return 0; }
+
+void async_batch_wait(async_batch * batch) {
+    if (!batch || batch->pending == 0) {
+        return;
+    }
+    if (state().stream_ready && state().stream) {
+        ensure_thread_context();
+        std::lock_guard<std::mutex> slock(state().stream_mu);
+        const axclError ret = axclrtSynchronizeStream(state().stream);
+        if (ret != AXCL_SUCC) {
+            warn("axclrtSynchronizeStream", ret);
+            fprintf(stderr, "axera axcl: fatal async stream sync error 0x%x; aborting\n", (unsigned) ret);
+            std::abort();
+        }
+    }
+    batch->pending = 0;
+}
+
+void async_batch_delete(async_batch * batch) {
+    if (!batch) {
+        return;
+    }
+    async_batch_wait(batch);
+    delete batch;
+}
+
+bool async_batch_add(async_batch * batch, kernel_handle handle, const char *, const io_set & io, const char *) {
+    auto * k = as_kernel(handle);
+    if (!batch || !k || !k->binding || !state().stream_ready || !state().stream) {
+        return false;
+    }
+    ensure_thread_context();
+    std::lock_guard<std::mutex> lock(k->mu);
+    for (uint32_t i = 0; i < io.nInputSize; ++i) {
+        const io_buffer & b = io.pInputs[i];
+        if (!check("axclrtEngineSetInputBufferByIndex",
+                   axclrtEngineSetInputBufferByIndex(k->binding, i, b.pDevAddr, b.bytes))) {
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < io.nOutputSize; ++i) {
+        const io_buffer & b = io.pOutputs[i];
+        if (!check("axclrtEngineSetOutputBufferByIndex",
+                   axclrtEngineSetOutputBufferByIndex(k->binding, i, b.pDevAddr, b.bytes))) {
+            return false;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> slock(state().stream_mu);
+        if (!check("axclrtEngineExecuteAsync",
+                   axclrtEngineExecuteAsync(k->model_id, k->context_id, 0, k->binding, state().stream))) {
+            return false;
+        }
+    }
+    batch->pending++;
+    return true;
+}
+
+size_t async_batch_size(const async_batch * batch) {
+    return batch ? batch->pending : 0;
+}
 
 }  // namespace rt
 }  // namespace axera

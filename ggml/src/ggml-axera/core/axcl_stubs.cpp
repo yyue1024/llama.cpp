@@ -82,6 +82,7 @@ axclError axclrtEngineGetAffinity(uint64_t, axclrtEngineSet * set) {
     return AXCL_SUCC;
 }
 axclError axclrtEngineExecute(uint64_t, uint64_t, uint32_t, axclrtEngineIO) { return AXCL_SUCC; }
+axclError axclrtEngineExecuteAsync(uint64_t, uint64_t, uint32_t, axclrtEngineIO, axclrtStream) { return AXCL_SUCC; }
 
 axclError axclrtMalloc(void ** ptr, size_t size, axclrtMemMallocPolicy) {
     if (!ptr) return AXCL_ERR_RT_ILLEGAL_PARAM;
