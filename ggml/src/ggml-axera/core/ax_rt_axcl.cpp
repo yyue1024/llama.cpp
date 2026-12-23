@@ -324,15 +324,22 @@ kernel_handle load_from_mem(const void * model, size_t bytes) {
         return nullptr;
     }
     ensure_thread_context();
+    auto * k = new axcl_kernel;
+    const axclError host_ret = axclrtEngineLoadFromHostMem(model, bytes, &k->model_id);
+    if (host_ret == AXCL_SUCC) {
+        return k;
+    }
+    warn("axclrtEngineLoadFromHostMem (fallback to Malloc+H2D+LoadFromMem)", host_ret);
     void * dev_model = nullptr;
     if (!check("axclrtMalloc(model)", axclrtMalloc(&dev_model, bytes, AXCL_MEM_MALLOC_HUGE_FIRST)) || !dev_model) {
+        delete k;
         return nullptr;
     }
     if (!check("axclrtMemcpy(model H2D)", axclrtMemcpy(dev_model, model, bytes, AXCL_MEMCPY_HOST_TO_DEVICE))) {
         axclrtFree(dev_model);
+        delete k;
         return nullptr;
     }
-    auto * k = new axcl_kernel;
     const bool ok = check("axclrtEngineLoadFromMem", axclrtEngineLoadFromMem(dev_model, bytes, &k->model_id));
     axclrtFree(dev_model);
     if (!ok) {

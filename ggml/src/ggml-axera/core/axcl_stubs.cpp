@@ -34,6 +34,10 @@ axclError axclrtEngineLoadFromMem(const void *, uint64_t, uint64_t * modelId) {
     if (modelId) *modelId = 7;
     return AXCL_SUCC;
 }
+axclError axclrtEngineLoadFromHostMem(const void *, uint64_t, uint64_t * modelId) {
+    if (modelId) *modelId = 7;
+    return AXCL_SUCC;
+}
 axclError axclrtEngineUnload(uint64_t) { return AXCL_SUCC; }
 axclError axclrtEngineCreateContext(uint64_t, uint64_t * contextId) {
     if (contextId) *contextId = 8;
