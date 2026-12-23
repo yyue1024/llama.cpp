@@ -3114,7 +3114,67 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
         bool want_ple_cmm = (ple_cmm_mode == PLE_CMM_ON);
         if (ple_cmm_mode == PLE_CMM_AUTO) {
             if (axera::rt::copy_backend()) {
-                GGML_LOG_INFO("axera qwen4exp: PLE_CMM=auto skipped on copy backend (using file-backed PLE)\n");
+                const char * ple_dev_env = std::getenv("GGML_AXERA_Q4E_PLE_DEV");
+                const bool want_ple_dev = (ple_dev_env && *ple_dev_env && std::atoi(ple_dev_env) != 0);
+                std::string so_path;
+                if (const char * sp = std::getenv("GGML_AXERA_Q4E_PLE_KERNEL_SO"); sp && *sp) {
+                    so_path = sp;
+                } else if (const char * kd = std::getenv("GGML_AXERA_KERNEL_DIR"); kd && *kd) {
+                    so_path = std::string(kd) + "/libqwen4_ple_kernel.so";
+                }
+                size_t remain_b = 0, total_b = 0;
+                axera::rt::memory_info(&remain_b, &total_b);
+                const int heads = (ngram.ngram_size - 1) * ngram.heads_per_ngram;
+                if (want_ple_dev && !so_path.empty() && access(so_path.c_str(), R_OK) == 0 &&
+                    remain_b >= bytes + headroom && ple_table->ne[1] <= UINT32_MAX &&
+                    axera::rt::ple_dev_init(so_path.c_str(), bytes, (uint32_t) ple_table->ne[1],
+                                            (uint32_t) ple_row_bytes, (uint32_t) heads, (uint32_t) index_row)) {
+                    const int64_t t0 = ggml_time_us();
+                    std::string gguf_path;
+                    uint64_t gguf_off = 0;
+                    constexpr size_t CHUNK = 64u << 20;
+                    std::vector<uint8_t> stage(CHUNK);
+                    bool ok = false;
+                    if (resolve_mapped_file(ple_data, gguf_path, gguf_off)) {
+                        const int fd = open(gguf_path.c_str(), O_RDONLY | O_CLOEXEC);
+                        if (fd >= 0) {
+                            posix_fadvise(fd, (off_t) gguf_off, (off_t) bytes, POSIX_FADV_SEQUENTIAL);
+                            size_t done = 0;
+                            ok = true;
+                            while (done < bytes) {
+                                const size_t k = std::min(CHUNK, bytes - done);
+                                size_t got = 0;
+                                while (got < k) {
+                                    const ssize_t r = pread(fd, stage.data() + got, k - got,
+                                                            (off_t) (gguf_off + done + got));
+                                    if (r < 0 && errno == EINTR) continue;
+                                    if (r <= 0) { ok = false; break; }
+                                    got += (size_t) r;
+                                }
+                                if (!ok || !axera::rt::ple_dev_upload_chunk(done, stage.data(), k)) {
+                                    ok = false;
+                                    break;
+                                }
+                                posix_fadvise(fd, (off_t) (gguf_off + done), (off_t) k, POSIX_FADV_DONTNEED);
+                                done += k;
+                            }
+                            close(fd);
+                            ok = ok && done == bytes;
+                        }
+                    }
+                    if (ok) {
+                        fprintf(stderr, "axera qwen4exp: PLE_DEV loaded %.2f GiB to device CMM in %.2f s (free %.2f GiB, axclrtCpuKernel)\n",
+                                bytes / 1073741824.0, (ggml_time_us() - t0) / 1e6,
+                                (remain_b - bytes) / 1073741824.0);
+                    } else {
+                        GGML_LOG_WARN("axera qwen4exp: PLE_DEV upload failed; falling back to file-backed PLE\n");
+                        axera::rt::ple_dev_shutdown();
+                    }
+                } else {
+                    fprintf(stderr, "axera qwen4exp: PLE_DEV skipped (want=%d so=%s remain=%.2f GiB need=%.2f+%.2f GiB)\n",
+                            (int) want_ple_dev, so_path.c_str(), remain_b / 1073741824.0,
+                            bytes / 1073741824.0, headroom / 1073741824.0);
+                }
             } else {
                 size_t remain_b = 0, total_b = 0;
                 axera_cmm_memory(&remain_b, &total_b);
@@ -9029,8 +9089,18 @@ void qwen4exp::ensure_df2_ready() {
             nvfp4_head.lm_s2.reset();
             nvfp4_head.own_bank_cmm.reset();
         }
-        // If PLE_CMM was preloaded earlier and remaining anonymous CMM is too tight (or fragmented)
-        // for DFlash2 banks + per-slot pools, gracefully release PLE_CMM back to file-backed page cache.
+        // If PLE_DEV or PLE_CMM was preloaded earlier and remaining anonymous CMM is too tight (or fragmented)
+        // for DFlash2 banks + per-slot pools, gracefully release it back to file-backed page cache.
+        if (axera::rt::ple_dev_ready()) {
+            size_t cmm_free = 0, cmm_total = 0;
+            axera_cmm_memory(&cmm_free, &cmm_total);
+            const size_t df2_need = fbytes + (size_t) n_slots * (48ULL << 20) + (512ULL << 20);
+            if (cmm_free > 0 && cmm_free < df2_need) {
+                GGML_LOG_WARN("axera qwen4exp dflash2: releasing PLE_DEV (free %.2f GiB < need %.2f GiB)\n",
+                              cmm_free / 1073741824.0, df2_need / 1073741824.0);
+                axera::rt::ple_dev_shutdown();
+            }
+        }
         auto release_ple_cmm = [&](const char * why) {
             GGML_LOG_WARN("axera qwen4exp dflash2: releasing %.2f GiB PLE_CMM (%s)\n",
                           ple_cmm_total_bytes / 1073741824.0, why);
@@ -11237,6 +11307,27 @@ ggml_status qwen4exp::run_layered_prefill_packed(
     } guard{ this, {}, xb_direct_f32, ngram_deferred };
     xb_direct_f32 = true;
     ngram_deferred = false;
+    bool use_direct_ple = false;
+    if (axera::rt::ple_dev_ready() && total_pages > 0) {
+        const size_t page_bytes = (size_t) PREFILL_ROWS * (size_t) hidden * sizeof(ggml_bf16_t);
+        std::vector<axera_cmm *> bufs;
+        bufs.reserve((size_t) total_pages);
+        bool ok = (size_t) total_pages <= dyn_pre_pages.size();
+        for (int gp = 0; ok && gp < total_pages; ++gp) {
+            auto & dc = dyn_pre_pages[(size_t) gp];
+            auto it = dc.find("ple_embd");
+            if (it == dc.end() || !it->second || it->second->size < page_bytes) {
+                ok = false;
+                break;
+            }
+            bufs.push_back(&it->second);
+        }
+        if (ok) {
+            ngram_page_bufs = std::move(bufs);
+            ngram_deferred = true;
+            use_direct_ple = true;
+        }
+    }
 
     auto set_map_f32 = [&](std::map<std::string, axera_cmm> & m, const char * name, float v) {
         auto it = m.find(name);
@@ -11329,8 +11420,12 @@ ggml_status qwen4exp::run_layered_prefill_packed(
         }
         flush_range(layered_rt.res[0], slot_seed, (size_t) padded_rows * res_row_bytes);
 
-        // Gather PLE n-gram into pleb (copied per-page into dyn_pre_pages[gp]["ple_embd"] by fill_dynamic)
-        gather_ngram(text_tokens + ps.r0, ps.len, ps.c0);
+        // Gather PLE n-gram: when PLE_DEV is ready, write directly into device dyn_pre_pages[gp]["ple_embd"]
+        if (use_direct_ple) {
+            gather_ngram(text_tokens + ps.r0, ps.len, ps.c0, true, true, nullptr, 0, -1, ps.p0);
+        } else {
+            gather_ngram(text_tokens + ps.r0, ps.len, ps.c0);
+        }
 
         const int64_t win_lo = df2_capture_taps
             ? (ps.c0 + ps.len + df2.prefill_rem_after - qwen4exp_dflash2::DF2_KV_SLOTS) : INT64_MAX;
@@ -13481,6 +13576,30 @@ void qwen4exp::gather_tok_ple_batch(const tok_ple_slot_req * reqs, int n_reqs) {
         }
     }
 
+    if (axera::rt::ple_dev_ready()) {
+        std::vector<uint32_t> u32_idx(rows_all.size());
+        bool dev_ok = true;
+        for (size_t k = 0; k < rows_all.size(); ++k) {
+            if (rows_all[k] < 0 || rows_all[k] >= ple_table->ne[1]) {
+                dev_ok = false;
+                break;
+            }
+            u32_idx[k] = (uint32_t) rows_all[k];
+        }
+        if (dev_ok) {
+            std::vector<ggml_bf16_t> tmp_ple((size_t) nrows * ple_row_elems);
+            if (axera::rt::ple_dev_gather_to_host(u32_idx.data(), (uint32_t) nrows, tmp_ple.data())) {
+                for (int i = 0; i < nrows; ++i) {
+                    const row_job & j = jobs[(size_t) i];
+                    q8_row(tok_data + (size_t) j.tok_id * tok_row_bytes, hidden, j.tok_dst);
+                    std::memcpy(j.ple_dst, tmp_ple.data() + (size_t) i * ple_row_elems,
+                                ple_row_elems * sizeof(ggml_bf16_t));
+                }
+                return;
+            }
+        }
+    }
+
     const bool do_populate = ple_prefetch_policy == 2 || ple_prefetch_policy == 1;
     const bool do_willneed = ple_prefetch_policy == 3;
     std::vector<uint32_t> cold_pages;
@@ -13652,6 +13771,64 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0, bool use_
         run_rows(nrows, do_hash);
     }
     hash_timer.stop();
+    if (direct_pages && axera::rt::ple_dev_ready() && nrows > 0) {
+        axera_timer convert_timer("qwen4exp host_ngram_convert");
+        const int first_page = page_base + row_begin / PREFILL_ROWS;
+        const int last_page  = page_base + (row_begin + nrows - 1) / PREFILL_ROWS;
+        std::vector<uint32_t> page_idx;
+        page_idx.reserve((size_t) PREFILL_ROWS * (size_t) heads);
+        bool dev_ok = true;
+        for (int page = first_page; page <= last_page; ++page) {
+            const int page_start = (page - page_base) * PREFILL_ROWS;
+            const int r0 = std::max(row_begin, page_start);
+            const int r1 = std::min(row_begin + nrows, page_start + PREFILL_ROWS);
+            const int cnt = r1 - r0;
+            if (cnt <= 0 || r0 != page_start) {
+                dev_ok = false;
+                break;
+            }
+            page_idx.resize((size_t) cnt * (size_t) heads);
+            for (int r = 0; r < cnt; ++r) {
+                const int64_t * src = rows_all.data() + (size_t) (r0 - row_begin + r) * (size_t) heads;
+                uint32_t * dst = page_idx.data() + (size_t) r * (size_t) heads;
+                for (int h = 0; h < heads; ++h) {
+                    if (src[h] < 0 || src[h] >= ple_table->ne[1]) {
+                        dev_ok = false;
+                        break;
+                    }
+                    dst[h] = (uint32_t) src[h];
+                }
+                if (!dev_ok) {
+                    break;
+                }
+            }
+            axera_cmm * buf = ngram_page_bufs[(size_t) page];
+            if (!axera::rt::ple_dev_gather_page(page_idx.data(), (uint32_t) cnt, (uint32_t) PREFILL_ROWS,
+                                                (*buf)->mem, 0)) {
+                dev_ok = false;
+                break;
+            }
+        }
+        if (dev_ok) {
+            return;
+        }
+    } else if (!direct_pages && axera::rt::ple_dev_ready() && nrows > 0) {
+        axera_timer convert_timer("qwen4exp host_ngram_convert");
+        std::vector<uint32_t> u32_idx(rows_all.size());
+        bool dev_ok = true;
+        for (size_t k = 0; k < rows_all.size(); ++k) {
+            if (rows_all[k] < 0 || rows_all[k] >= ple_table->ne[1]) {
+                dev_ok = false;
+                break;
+            }
+            u32_idx[k] = (uint32_t) rows_all[k];
+        }
+        ggml_bf16_t * dst_base = direct_dst ? direct_dst : pleb.data();
+        if (dev_ok && dst_base &&
+            axera::rt::ple_dev_gather_to_host(u32_idx.data(), (uint32_t) nrows, dst_base)) {
+            return;
+        }
+    }
     const double hash_ms = ngram_trace ? hash_probe.ms() : 0.0;
     const long   hash_flt = ngram_trace ? hash_probe.faults() : 0;
     axera_timer page_timer("qwen4exp host_ngram_pages");

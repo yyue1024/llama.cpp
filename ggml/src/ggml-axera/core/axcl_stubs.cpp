@@ -3,6 +3,7 @@
 // GGML_AXERA_AXCL_STUBS=OFF to link the real SDK.
 #include <axcl.h>
 #include <axcl_rt.h>
+#include <axcl_rt_cpu_kernel.h>
 
 #include <cstdint>
 #include <cstdlib>
@@ -108,5 +109,16 @@ axclError axclrtMemset(void * dst, uint8_t value, size_t bytes) {
     return AXCL_SUCC;
 }
 const char * axclrtGetErrorString(axclError) { return "AXCL x86 stub"; }
+
+axclError axclrtCpuKernelLoadModule(const char *, axclrtCpuKernelModule * module) {
+    if (module) *module = (axclrtCpuKernelModule) (uintptr_t) 11;
+    return AXCL_SUCC;
+}
+axclError axclrtCpuKernelUnloadModule(axclrtCpuKernelModule) { return AXCL_SUCC; }
+axclError axclrtCpuKernelGet(axclrtCpuKernelModule, const char *, axclrtCpuKernel * kernel) {
+    if (kernel) *kernel = (axclrtCpuKernel) (uintptr_t) 12;
+    return AXCL_SUCC;
+}
+axclError axclrtLaunchCpuKernelAsync(axclrtCpuKernel, const axclrtCpuKernelArgs *, axclrtStream) { return AXCL_SUCC; }
 
 }  // extern "C"

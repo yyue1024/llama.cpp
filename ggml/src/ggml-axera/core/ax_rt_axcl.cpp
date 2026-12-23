@@ -4,6 +4,7 @@
 
 #include <axcl.h>
 #include <axcl_rt.h>
+#include <axcl_rt_cpu_kernel.h>
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -150,6 +151,7 @@ void shutdown() {
     if (s.context_ready && s.context) {
         axclrtSetCurrentContext(s.context);
     }
+    ple_dev_shutdown();
     if (s.stream_ready) {
         axclrtDestroyStream(s.stream);
         s.stream_ready = false;
@@ -534,6 +536,296 @@ bool async_batch_add(async_batch * batch, kernel_handle handle, const char *, co
 
 size_t async_batch_size(const async_batch * batch) {
     return batch ? batch->pending : 0;
+}
+
+namespace {
+
+struct ple_dev_params {
+    uint32_t valid_rows;
+    uint32_t pad_rows;
+    uint32_t heads;
+    uint32_t index_row;
+    uint32_t ple_row_bytes;
+    uint32_t table_rows;
+};
+
+struct ple_dev_state {
+    bool                  ready = false;
+    axclrtCpuKernelModule mod = nullptr;
+    axclrtCpuKernel       kern = nullptr;
+    axclrtStream          stream = nullptr;
+    void *                dev_table = nullptr;
+    void *                dev_idx = nullptr;
+    void *                dev_host_out = nullptr;
+    size_t                table_bytes = 0;
+    size_t                idx_cap_bytes = 0;
+    size_t                host_out_cap_bytes = 0;
+    uint32_t              table_rows = 0;
+    uint32_t              row_bytes = 0;
+    uint32_t              heads = 0;
+    uint32_t              index_row = 0;
+    std::mutex            mu;
+};
+
+ple_dev_state & ple_state() {
+    static ple_dev_state * ps = new ple_dev_state();
+    return *ps;
+}
+
+}  // namespace
+
+void ple_dev_shutdown() {
+    ple_dev_state & ps = ple_state();
+    std::lock_guard<std::mutex> lock(ps.mu);
+    if (!ps.ready && !ps.dev_table && !ps.dev_idx && !ps.mod && !ps.stream) {
+        return;
+    }
+    if (state().context_ready && state().context) {
+        axclrtSetCurrentContext(state().context);
+        if (ps.stream) {
+            axclrtSynchronizeStream(ps.stream);
+            axclrtDestroyStream(ps.stream);
+        }
+        if (ps.dev_host_out) {
+            axclrtFree(ps.dev_host_out);
+        }
+        if (ps.dev_idx) {
+            axclrtFree(ps.dev_idx);
+        }
+        if (ps.dev_table) {
+            axclrtFree(ps.dev_table);
+        }
+        if (ps.mod) {
+            axclrtCpuKernelUnloadModule(ps.mod);
+        }
+    }
+    ps.ready = false;
+    ps.mod = nullptr;
+    ps.kern = nullptr;
+    ps.stream = nullptr;
+    ps.dev_table = nullptr;
+    ps.dev_idx = nullptr;
+    ps.dev_host_out = nullptr;
+    ps.table_bytes = 0;
+    ps.idx_cap_bytes = 0;
+    ps.host_out_cap_bytes = 0;
+}
+
+bool ple_dev_init(const char * so_path, size_t table_bytes, uint32_t table_rows,
+                  uint32_t row_bytes, uint32_t heads, uint32_t index_row) {
+    if (!so_path || !*so_path || !table_bytes || !init()) {
+        return false;
+    }
+    ple_dev_shutdown();
+    ple_dev_state & ps = ple_state();
+    std::lock_guard<std::mutex> lock(ps.mu);
+    ensure_thread_context();
+
+    if (!check("axclrtCpuKernelLoadModule", axclrtCpuKernelLoadModule(so_path, &ps.mod)) || !ps.mod) {
+        return false;
+    }
+    if (!check("axclrtCpuKernelGet", axclrtCpuKernelGet(ps.mod, "qwen4_ple_gather_q8_bf16", &ps.kern)) || !ps.kern) {
+        axclrtCpuKernelUnloadModule(ps.mod);
+        ps.mod = nullptr;
+        return false;
+    }
+    if (!check("axclrtCreateStream(ple)", axclrtCreateStream(&ps.stream)) || !ps.stream) {
+        axclrtCpuKernelUnloadModule(ps.mod);
+        ps.mod = nullptr;
+        ps.kern = nullptr;
+        return false;
+    }
+    // Uncached CMM: skips Worker AX_SYS_MinvalidateCache on 20.3 GiB input tensor
+    if (!check("axclrtMalloc(ple_table)", axclrtMalloc(&ps.dev_table, table_bytes, AXCL_MEM_MALLOC_HUGE_FIRST)) || !ps.dev_table) {
+        axclrtDestroyStream(ps.stream);
+        axclrtCpuKernelUnloadModule(ps.mod);
+        ps.stream = nullptr;
+        ps.mod = nullptr;
+        ps.kern = nullptr;
+        return false;
+    }
+    const size_t idx_bytes = 256u * (size_t) heads * sizeof(uint32_t);
+    if (!check("axclrtMalloc(ple_idx)", axclrtMalloc(&ps.dev_idx, idx_bytes, AXCL_MEM_MALLOC_HUGE_FIRST)) || !ps.dev_idx) {
+        axclrtFree(ps.dev_table);
+        axclrtDestroyStream(ps.stream);
+        axclrtCpuKernelUnloadModule(ps.mod);
+        ps.dev_table = nullptr;
+        ps.stream = nullptr;
+        ps.mod = nullptr;
+        ps.kern = nullptr;
+        return false;
+    }
+    const size_t host_out_bytes = 256u * (size_t) heads * (size_t) index_row * sizeof(uint16_t);
+    if (!check("axclrtMallocCached(ple_host_out)", axclrtMallocCached(&ps.dev_host_out, host_out_bytes, AXCL_MEM_MALLOC_HUGE_FIRST)) || !ps.dev_host_out) {
+        axclrtFree(ps.dev_idx);
+        axclrtFree(ps.dev_table);
+        axclrtDestroyStream(ps.stream);
+        axclrtCpuKernelUnloadModule(ps.mod);
+        ps.dev_idx = nullptr;
+        ps.dev_table = nullptr;
+        ps.stream = nullptr;
+        ps.mod = nullptr;
+        ps.kern = nullptr;
+        return false;
+    }
+    ps.table_bytes = table_bytes;
+    ps.idx_cap_bytes = idx_bytes;
+    ps.host_out_cap_bytes = host_out_bytes;
+    ps.table_rows = table_rows;
+    ps.row_bytes = row_bytes;
+    ps.heads = heads;
+    ps.index_row = index_row;
+    ps.ready = true;
+    return true;
+}
+
+bool ple_dev_upload_chunk(size_t offset, const void * host_src, size_t bytes) {
+    ple_dev_state & ps = ple_state();
+    std::lock_guard<std::mutex> lock(ps.mu);
+    if (!ps.ready || !ps.dev_table || !host_src || offset + bytes > ps.table_bytes) {
+        return false;
+    }
+    ensure_thread_context();
+    return check("axclrtMemcpy(ple_table H2D)",
+                 axclrtMemcpy((uint8_t *) ps.dev_table + offset, host_src, bytes, AXCL_MEMCPY_HOST_TO_DEVICE));
+}
+
+bool ple_dev_ready() {
+    return ple_state().ready;
+}
+
+bool ple_dev_gather_page(const uint32_t * row_indices, uint32_t valid_rows, uint32_t pad_rows,
+                         const memory & dst_mem, size_t dst_offset) {
+    ple_dev_state & ps = ple_state();
+    std::lock_guard<std::mutex> lock(ps.mu);
+    if (!ps.ready || !dst_mem.dev || valid_rows > pad_rows) {
+        return false;
+    }
+    const size_t idx_bytes = (size_t) valid_rows * ps.heads * sizeof(uint32_t);
+    if (idx_bytes > ps.idx_cap_bytes) {
+        return false;
+    }
+    ensure_thread_context();
+    if (idx_bytes > 0) {
+        if (!check("axclrtMemcpyAsync(ple_idx H2D)",
+                   axclrtMemcpyAsync(ps.dev_idx, row_indices, idx_bytes, AXCL_MEMCPY_HOST_TO_DEVICE, ps.stream))) {
+            return false;
+        }
+    }
+    const uint64_t out_bytes = (uint64_t) pad_rows * ps.heads * ps.index_row * sizeof(uint16_t);
+    axclrtCpuKernelTensor inputs[2]{};
+    inputs[0].devPtr   = ps.dev_table;
+    inputs[0].size     = ps.table_bytes;
+    inputs[0].dataType = AX_ENGINE_DT_UINT8;
+    inputs[0].dimCount = 2;
+    inputs[0].dims[0]  = ps.table_rows;
+    inputs[0].dims[1]  = ps.row_bytes;
+
+    inputs[1].devPtr   = ps.dev_idx;
+    inputs[1].size     = idx_bytes > 0 ? idx_bytes : sizeof(uint32_t);
+    inputs[1].dataType = AX_ENGINE_DT_UINT32;
+    inputs[1].dimCount = 2;
+    inputs[1].dims[0]  = valid_rows;
+    inputs[1].dims[1]  = ps.heads;
+
+    axclrtCpuKernelTensor output{};
+    output.devPtr   = (uint8_t *) dst_mem.dev + dst_offset;
+    output.size     = out_bytes;
+    output.dataType = AX_ENGINE_DT_UINT16;
+    output.dimCount = 3;
+    output.dims[0]  = pad_rows;
+    output.dims[1]  = ps.heads;
+    output.dims[2]  = ps.index_row;
+
+    ple_dev_params p{ valid_rows, pad_rows, ps.heads, ps.index_row, ps.row_bytes, ps.table_rows };
+    axclrtCpuKernelArgs kargs{};
+    kargs.inputCount  = 2;
+    kargs.inputs      = inputs;
+    kargs.outputCount = 1;
+    kargs.outputs     = &output;
+    kargs.params      = &p;
+    kargs.paramsSize  = sizeof(p);
+
+    if (!check("axclrtLaunchCpuKernelAsync(ple)", axclrtLaunchCpuKernelAsync(ps.kern, &kargs, ps.stream))) {
+        return false;
+    }
+    if (!check("axclrtSynchronizeStream(ple)", axclrtSynchronizeStream(ps.stream))) {
+        return false;
+    }
+    return true;
+}
+
+bool ple_dev_gather_to_host(const uint32_t * row_indices, uint32_t nrows, void * host_dst) {
+    if (nrows == 0) {
+        return true;
+    }
+    ple_dev_state & ps = ple_state();
+    std::lock_guard<std::mutex> lock(ps.mu);
+    if (!ps.ready || !ps.dev_host_out || !row_indices || !host_dst) {
+        return false;
+    }
+    ensure_thread_context();
+    const size_t row_out_bytes = (size_t) ps.heads * (size_t) ps.index_row * sizeof(uint16_t);
+    uint32_t done = 0;
+    while (done < nrows) {
+        const uint32_t chunk = std::min<uint32_t>(256u, nrows - done);
+        const size_t idx_bytes = (size_t) chunk * (size_t) ps.heads * sizeof(uint32_t);
+        const size_t out_bytes = (size_t) chunk * row_out_bytes;
+        if (idx_bytes > ps.idx_cap_bytes || out_bytes > ps.host_out_cap_bytes) {
+            return false;
+        }
+        if (!check("axclrtMemcpyAsync(ple_idx H2D)",
+                   axclrtMemcpyAsync(ps.dev_idx, row_indices + (size_t) done * (size_t) ps.heads,
+                                     idx_bytes, AXCL_MEMCPY_HOST_TO_DEVICE, ps.stream))) {
+            return false;
+        }
+        axclrtCpuKernelTensor inputs[2]{};
+        inputs[0].devPtr   = ps.dev_table;
+        inputs[0].size     = ps.table_bytes;
+        inputs[0].dataType = AX_ENGINE_DT_UINT8;
+        inputs[0].dimCount = 2;
+        inputs[0].dims[0]  = ps.table_rows;
+        inputs[0].dims[1]  = ps.row_bytes;
+
+        inputs[1].devPtr   = ps.dev_idx;
+        inputs[1].size     = idx_bytes;
+        inputs[1].dataType = AX_ENGINE_DT_UINT32;
+        inputs[1].dimCount = 2;
+        inputs[1].dims[0]  = chunk;
+        inputs[1].dims[1]  = ps.heads;
+
+        axclrtCpuKernelTensor output{};
+        output.devPtr   = ps.dev_host_out;
+        output.size     = out_bytes;
+        output.dataType = AX_ENGINE_DT_UINT16;
+        output.dimCount = 3;
+        output.dims[0]  = chunk;
+        output.dims[1]  = ps.heads;
+        output.dims[2]  = ps.index_row;
+
+        ple_dev_params p{ chunk, chunk, ps.heads, ps.index_row, ps.row_bytes, ps.table_rows };
+        axclrtCpuKernelArgs kargs{};
+        kargs.inputCount  = 2;
+        kargs.inputs      = inputs;
+        kargs.outputCount = 1;
+        kargs.outputs     = &output;
+        kargs.params      = &p;
+        kargs.paramsSize  = sizeof(p);
+
+        if (!check("axclrtLaunchCpuKernelAsync(ple_host)", axclrtLaunchCpuKernelAsync(ps.kern, &kargs, ps.stream))) {
+            return false;
+        }
+        if (!check("axclrtSynchronizeStream(ple_host)", axclrtSynchronizeStream(ps.stream))) {
+            return false;
+        }
+        if (!check("axclrtMemcpy(ple_host D2H)",
+                   axclrtMemcpy((uint8_t *) host_dst + (size_t) done * row_out_bytes,
+                                ps.dev_host_out, out_bytes, AXCL_MEMCPY_DEVICE_TO_HOST))) {
+            return false;
+        }
+        done += chunk;
+    }
+    return true;
 }
 
 }  // namespace rt

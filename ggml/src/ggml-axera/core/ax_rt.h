@@ -109,6 +109,25 @@ bool          async_batch_add(async_batch * batch, kernel_handle handle, const c
 void          async_batch_wait(async_batch * batch);
 size_t        async_batch_size(const async_batch * batch);
 
+// AXCL device-side PLE gather offload via axclrtCpuKernel (no-op on native runtime)
+#ifdef AXERA_RT_AXCL
+bool ple_dev_init(const char * so_path, size_t table_bytes, uint32_t table_rows,
+                  uint32_t row_bytes, uint32_t heads, uint32_t index_row);
+bool ple_dev_upload_chunk(size_t offset, const void * host_src, size_t bytes);
+void ple_dev_shutdown();
+bool ple_dev_ready();
+bool ple_dev_gather_page(const uint32_t * row_indices, uint32_t valid_rows, uint32_t pad_rows,
+                         const memory & dst_mem, size_t dst_offset);
+bool ple_dev_gather_to_host(const uint32_t * row_indices, uint32_t nrows, void * host_dst);
+#else
+inline bool ple_dev_init(const char *, size_t, uint32_t, uint32_t, uint32_t, uint32_t) { return false; }
+inline bool ple_dev_upload_chunk(size_t, const void *, size_t) { return false; }
+inline void ple_dev_shutdown() {}
+inline bool ple_dev_ready() { return false; }
+inline bool ple_dev_gather_page(const uint32_t *, uint32_t, uint32_t, const memory &, size_t) { return false; }
+inline bool ple_dev_gather_to_host(const uint32_t *, uint32_t, void *) { return false; }
+#endif
+
 }  // namespace rt
 }  // namespace axera
 
