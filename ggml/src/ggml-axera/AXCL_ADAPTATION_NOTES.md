@@ -24,6 +24,7 @@
 | **Commit 2** | `489f76f79` | **已提交（实机已验证）** | `ggml-axera: enable AXCL async batch execution via axclrtEngineExecuteAsync` | 2 文件 (`+81 / -11`) | 运行时 opt-in：`GGML_AXERA_ASYNC=1` |
 | **Commit 3** | `da7414f39` | **已提交（实机已验证）** | `ggml-axera: add opt-in AXCL device-side PLE gather offload for Qwen4` | 6 文件 (`+708 / -3`) | 运行时 opt-in：`GGML_AXERA_Q4E_PLE_DEV=1`（默认关闭） |
 | **Commit 4** | `f7b857cac` | **已提交（待上板复测）** | `ggml-axera: prefer axclrtEngineLoadFromHostMem in AXCL load_from_mem` | 2 文件 (`+12 / -1`) | 失败自动回退原 `Malloc+H2D+LoadFromMem`，或 `git revert f7b857cac` |
+| **Commit 5** | `cb0811b39` | **已提交（待上板复测）** | `ggml-axera: pipeline AXCL PLE stream ops and harden axcl_state lifetime` | 3 文件 (`+172 / -66`) | 仅在 `GGML_AXERA_Q4E_PLE_DEV=1` 生效，或 `git revert cb0811b39` |
 
 ---
 
@@ -110,7 +111,7 @@ cmake --build build-axcl --target llama-completion llama-server -j$(nproc)
 
 ---
 
-## 5. 优化提交详细修改逻辑（Commit 2 / 3 / 4）
+## 5. 优化提交详细修改逻辑（Commit 2 / 3 / 4 / 5）
 
 ### 5.1 Commit 2（`489f76f79`）：P0 异步批提交（`GGML_AXERA_ASYNC=1`）
 - **改动范围**：`core/ax_rt_axcl.cpp`、`core/axcl_stubs.cpp`（`+81 / -11`，不改动模型层）。
@@ -143,6 +144,14 @@ cmake --build build-axcl --target llama-completion llama-server -j$(nproc)
   1. `load_from_mem()` 优先调用 `axclrtEngineLoadFromHostMem(model, bytes, &k->model_id)`，支持 AX8860 Engine V3 卡端权重原地复用（in-place），消除原手动 `Malloc + H2D + LoadFromMem + Free` 带来的二次拷贝与 2x 加载期瞬时 CMM 峰值；
   2. 若 `axclrtEngineLoadFromHostMem` 返回非 `AXCL_SUCC`，打印警告并自动回退至原 `axclrtMalloc + H2D + axclrtEngineLoadFromMem + axclrtFree` 路径，保证向下兼容；
   3. **验证状态**：已完成 AXCL 头文件/Stub 编译验证，冷启提速幅度待上板实测确认。
+
+### 5.4 Commit 5（`cb0811b39`）：PLE 流流水线批提交与 `axcl_state` 生命周期加固
+- **改动范围**：`core/ax_rt.h`、`core/ax_rt_axcl.cpp`、`models/qwen4exp/qwen4exp.cpp`（`+172 / -66`）。
+- **核心逻辑**：
+  1. **多页 PLE 批提交（`ple_dev_gather_pages`）**：将 `ps.dev_idx` 容量扩展至 4,096 行（16 页 × 256 行），`qwen4exp.cpp` 在 `direct_pages` 路径一次传入整批页请求；每批最多 16 页合并为 **1 次 `axclrtMemcpyAsync(H2D)` + N 次 `axclrtLaunchCpuKernelAsync` + 1 次 `axclrtSynchronizeStream`**，大幅削减长文 Prefill（如 `p4k` 16 页、`p32k` 128 页）的逐页同步往返；
+  2. **异步 D2H 合并（`ple_dev_gather_to_host`）**：在 `ps.stream` 上直接串联 `axclrtLaunchCpuKernelAsync` → `axclrtMemcpyAsync(D2H, ps.stream)` → 1 次 `axclrtSynchronizeStream`（利用 AXCL Worker Stream FIFO 严格保序），每 chunk 减少 1 次 Host↔Device 握手；
+  3. **`axcl_state` immortal singleton 加固**：将 `state()` 中的局部静态对象改为 heap 分配不析构（`static axcl_state * s = new axcl_state();`），避免进程退出阶段先构造的全局对象析构调用 `free()`/`destroy()` 时触发 `s.mu` 析构竞争；
+  4. **验证状态**：已完成 AXCL 头文件/Stub 编译验证，可与 Commit 4 一起上板联测。
 
 ---
 
