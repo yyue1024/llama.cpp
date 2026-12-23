@@ -304,18 +304,18 @@ class qwen38_flash final : public model, public seq_model, kv_tail {
     struct df2_kernel {
         std::string                        role;
         std::vector<char>                  model;
-        AX_ENGINE_HANDLE                   handle = nullptr;
-        AX_ENGINE_IO_INFO_T *              info   = nullptr;
+        axera_kernel_handle                handle = nullptr;
+        std::unique_ptr<axera_io_info>     info;
         std::vector<AX_ENGINE_IO_BUFFER_T> in;
         std::vector<AX_ENGINE_IO_BUFFER_T> out;
 
         ~df2_kernel() { destroy(); }
         void destroy() {
             if (handle) {
-                AX_ENGINE_DestroyHandle(handle);
+                axera::rt::destroy(handle);
                 handle = nullptr;
-                info   = nullptr;
             }
+            info.reset();
             model.clear();
             in.clear();
             out.clear();
@@ -333,18 +333,18 @@ class qwen38_flash final : public model, public seq_model, kv_tail {
             if (!f.read(model.data(), (std::streamsize) sz)) {
                 GGML_ABORT("axera qwen38_flash dflash2: failed reading kernel %s\n", path.c_str());
             }
-            int ret = AX_ENGINE_CreateHandle(&handle, model.data(), (AX_U32) sz);
-            if (ret == 0) {
+            handle = axera::rt::load_from_mem(model.data(), sz);
+            bool ok = (handle != nullptr);
+            if (ok) {
                 axera_npu_set_affinity(handle, tag, path.c_str());
+                ok = axera::rt::create_context(handle);
             }
-            if (ret == 0) {
-                ret = AX_ENGINE_CreateContext(handle);
+            if (ok) {
+                info = std::make_unique<axera_io_info>();
+                ok = axera::rt::get_io_info(handle, info.get());
             }
-            if (ret == 0) {
-                ret = AX_ENGINE_GetIOInfo(handle, &info);
-            }
-            if (ret != 0 || !info) {
-                GGML_ABORT("axera qwen38_flash dflash2: failed to load %s (%s, 0x%x)\n", tag, path.c_str(), ret);
+            if (!ok || !info) {
+                GGML_ABORT("axera qwen38_flash dflash2: failed to load %s (%s)\n", tag, path.c_str());
             }
             in.resize(info->nInputSize);
             out.resize(info->nOutputSize);
@@ -352,15 +352,15 @@ class qwen38_flash final : public model, public seq_model, kv_tail {
         void run_with(const std::vector<AX_ENGINE_IO_BUFFER_T> & vin,
                       const std::vector<AX_ENGINE_IO_BUFFER_T> & vout,
                       const char * label) const {
-            AX_ENGINE_IO_T io{};
-            io.nInputSize  = (AX_U32) vin.size();
+            axera_io_set io{};
+            io.nInputSize  = (uint32_t) vin.size();
             io.pInputs     = const_cast<AX_ENGINE_IO_BUFFER_T *>(vin.data());
-            io.nOutputSize = (AX_U32) vout.size();
+            io.nOutputSize = (uint32_t) vout.size();
             io.pOutputs    = const_cast<AX_ENGINE_IO_BUFFER_T *>(vout.data());
             axera_timer t(label);
-            const int ret = AX_ENGINE_RunSync(handle, &io);
+            const int ret = axera::rt::run_sync(handle, io);
             if (ret != 0) {
-                GGML_ABORT("axera qwen38_flash dflash2: %s AX_ENGINE_RunSync failed (0x%x)\n", label, ret);
+                GGML_ABORT("axera qwen38_flash dflash2: %s run_sync failed (0x%x)\n", label, ret);
             }
         }
         void run(const char * label) const { run_with(in, out, label); }

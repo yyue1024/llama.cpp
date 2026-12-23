@@ -2151,6 +2151,23 @@ void cpu_compute(ggml_cgraph * g, ggml_tensor ** nodes, int n, const char * what
     if (ggml_backend_graph_compute(cpu[c], &view) != GGML_STATUS_SUCCESS) {
         GGML_ABORT("axera: %s failed on the CPU backend\n", what);
     }
+    if (axera::rt::copy_backend()) {
+        for (int i = 0; i < n; i++) {
+            ggml_tensor * t = nodes[i];
+            if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE) || ggml_is_empty(t) || !t->data) {
+                continue;
+            }
+            ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+            if (buf && ggml_backend_buffer_is_axera(buf)) {
+                auto * bctx = (ggml_backend_axera_buffer_context *) buf->context;
+                if (bctx && bctx->mem.host &&
+                    (const char *) t->data >= (const char *) bctx->mem.host &&
+                    (const char *) t->data + ggml_nbytes(t) <= (const char *) bctx->mem.host + bctx->size) {
+                    bctx->sync_to_device(t->data, ggml_nbytes(t));
+                }
+            }
+        }
+    }
 }
 
 }  // namespace axera

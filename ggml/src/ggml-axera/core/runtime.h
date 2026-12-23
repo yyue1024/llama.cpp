@@ -10,9 +10,21 @@
 #include "ggml-impl.h"
 
 #include "affinity.h"
+#include "ax_rt.h"
 
-#include <ax_engine_api.h>
-#include <ax_sys_api.h>
+using AX_U32  = uint32_t;
+using AX_U64  = uint64_t;
+using AX_S32  = int32_t;
+using AX_S8   = int8_t;
+using AX_VOID = void;
+using AX_ENGINE_IO_BUFFER_T = axera_io_buffer;
+using AX_ENGINE_IO_T        = axera_io_set;
+using AX_ENGINE_IOMETA_T    = axera_io_meta;
+using AX_ENGINE_IO_INFO_T   = axera_io_info;
+using AX_ENGINE_HANDLE      = axera_kernel_handle;
+constexpr int AX_ENGINE_DT_UINT8    = axera_dtype_uint8;
+constexpr int AX_ENGINE_DT_FLOAT32  = axera_dtype_float32;
+constexpr int AX_ENGINE_DT_BFLOAT16 = axera_dtype_bfloat16;
 
 #include <atomic>
 #include <chrono>
@@ -100,6 +112,7 @@ uint32_t axera_n_ctx();
 void axera_mem_trace(const char * ev, const char * tag, uint64_t phy, size_t size);
 
 struct ggml_backend_axera_buffer_context {
+    axera::rt::memory mem;
     AX_U64 phy  = 0;
     void * vir  = nullptr;
     size_t size = 0;
@@ -112,46 +125,40 @@ struct ggml_backend_axera_buffer_context {
     mutable uint64_t     clean_epoch = 0;
 
     ~ggml_backend_axera_buffer_context() {
-        if (vir && !view) {
-            if (!nc && size) {  // no dirty line of ours may reach the memory after its next owner (the engine) writes it
-                AX_SYS_MflushCache(phy, vir, (AX_U32) size);
-                AX_SYS_MinvalidateCache(phy, vir, (AX_U32) size);
-            }
-            axera_mem_trace("free", nc ? "nc" : "c", phy, size);
-            AX_SYS_MemFree(phy, vir);
+        if (mem.owned && mem.host && !view) {
+            axera_mem_trace("free", nc ? "nc" : "c", mem.phy, size);
+            axera::rt::free(&mem);
         }
     }
 
-    AX_U64 phy_of(const void * p) const { return phy + ((const char *) p - (const char *) vir); }
+    void *   map(size_t off = 0) const { return axera::rt::map(mem, off); }
+    void *   dev_of(const void * p) const { return (char *) mem.dev + off_of(p); }
+    size_t   off_of(const void * p) const { return (size_t) ((const char *) p - (const char *) mem.host); }
+    uint64_t phy_of(const void * p) const { return mem.phy + off_of(p); }
 
-    void flush(void * p, size_t n) const {
-        if (n && !nc) {
-            constexpr size_t CH = (size_t) 1 << 30;  // AX_SYS_MflushCache takes AX_U32 (< 4 GiB)
-            char * cur = (char *) p;
-            for (size_t rem = n; rem > 0;) {
-                const size_t step = rem < CH ? rem : CH;
-                AX_SYS_MflushCache(phy_of(cur), cur, (AX_U32) step);
-                cur += step;
-                rem -= step;
-            }
+    void sync_to_device(void * p, size_t n) const {
+        if (n && (!nc || axera::rt::copy_backend())) {
+            axera::rt::sync_to_device(mem, off_of(p), n);
         }
     }
-
-    void invalidate(void * p, size_t n) const {
-        if (n && !nc) {
-            constexpr size_t CH = (size_t) 1 << 30;  // AX_SYS_MinvalidateCache takes AX_U32 (< 4 GiB)
-            char * cur = (char *) p;
-            for (size_t rem = n; rem > 0;) {
-                const size_t step = rem < CH ? rem : CH;
-                AX_SYS_MinvalidateCache(phy_of(cur), cur, (AX_U32) step);
-                cur += step;
-                rem -= step;
-            }
+    void sync_from_device(void * p, size_t n) const {
+        if (n && (!nc || axera::rt::copy_backend())) {
+            axera::rt::sync_from_device(mem, off_of(p), n);
         }
     }
+    void sync_to_device() const { sync_to_device(map(), size); }
+    void sync_from_device() const { sync_from_device(map(), size); }
 
-    void flush() const { flush(vir, size); }
-    void invalidate() const { invalidate(vir, size); }
+    void flush(void * p, size_t n) const { sync_to_device(p, n); }
+    void invalidate(void * p, size_t n) const { sync_from_device(p, n); }
+    void flush() const { sync_to_device(); }
+    void invalidate() const { sync_from_device(); }
+
+    void release_shadow(void * p, size_t n) const { if (n) axera::rt::release_shadow(mem, off_of(p), n); }
+    void release_shadow(size_t off, size_t n) const { if (n) axera::rt::release_shadow(mem, off, n); }
+    void release_shadow() const { axera::rt::release_shadow(mem, 0, size); }
+    void fill_zero(size_t off, size_t n) const { if (n) axera::rt::fill(mem, off, n, 0); }
+    void fill_zero() const { axera::rt::fill(mem, 0, size, 0); }
 };
 
 using axera_cmm = std::unique_ptr<ggml_backend_axera_buffer_context>;
@@ -164,12 +171,12 @@ axera_cmm axera_cmm_alloc_nc(size_t size);  // non-cacheable (host writes only)
 // bytes off .. off + size of b as a buffer of its own (b outlives it)
 axera_cmm axera_cmm_view(const ggml_backend_axera_buffer_context * b, size_t off, size_t size);
 // a kernel IO entry over p (within ctx)
-AX_ENGINE_IO_BUFFER_T axera_io(const ggml_backend_axera_buffer_context * ctx, void * p, uint64_t size);
-inline AX_ENGINE_IO_BUFFER_T axera_io(const axera_cmm & c, size_t size) {
-    return axera_io(c.get(), c->vir, size);
+axera_io_buffer axera_io(const ggml_backend_axera_buffer_context * ctx, void * p, uint64_t size);
+inline axera_io_buffer axera_io(const axera_cmm & c, size_t size) {
+    return axera_io(c.get(), c->map(), size);
 }
-inline AX_ENGINE_IO_BUFFER_T axera_io(const axera_cmm & c) {
-    return axera_io(c.get(), c->vir, c->size);
+inline axera_io_buffer axera_io(const axera_cmm & c) {
+    return axera_io(c.get(), c->map(), c->size);
 }
 
 extern std::atomic<uint64_t> axera_graph_epoch;  // graphs computed so far

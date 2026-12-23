@@ -457,7 +457,7 @@ lightnav_vit_full::lightnav_vit_full(const manifest & m) :
         GGML_ASSERT(2 * (int) v.k->info->pInputs[v.k->input("cos")].pShape[1] == HD);
         GGML_ASSERT(v.k->in_bytes("px") / v.N == k.in_bytes("px") / ks[0].N && "axera lightnav_vit_full: the vit kernels' patch rows differ");
         for (uint32_t i = 0; i < v.k->info->nInputSize; ++i) {
-            const char * n = v.k->info->pInputs[i].pName;
+            const char * n = v.k->info->pInputs[i].pName.c_str();
             if (is_weight(n) && v.k->in_bytes(n) != k.in_bytes(n)) {
                 GGML_ABORT("axera lightnav_vit_full: %s: weight %s differs from %s's\n", v.role.c_str(), n, ks[0].role.c_str());
             }
@@ -960,11 +960,11 @@ ggml_status lightnav_vit_full::compute(ggml_cgraph * g) {
     std::vector<AX_ENGINE_IO_BUFFER_T> in(kv.info->nInputSize), outs(kv.info->nOutputSize);
     for (uint32_t i = 0; i < kv.info->nInputSize; ++i) {
         const AX_ENGINE_IOMETA_T & m = kv.info->pInputs[i];
-        in[i]                        = axera_io(io(v, m.pName), m.nSize);
+        in[i]                        = axera_io(io(v, m.pName.c_str()), m.nSize);
     }
     for (uint32_t i = 0; i < kv.info->nOutputSize; ++i) {
         const AX_ENGINE_IOMETA_T & m = kv.info->pOutputs[i];
-        outs[i]                      = axera_io(io(v, m.pName, true), m.nSize);
+        outs[i]                      = axera_io(io(v, m.pName.c_str(), true), m.nSize);
     }
     {
         axera_timer tm("vit (one call)");

@@ -959,18 +959,18 @@ class qwen4exp final : public model {
     struct df2_kernel {
         std::string                        role;
         std::vector<char>                  model;
-        AX_ENGINE_HANDLE                   handle = nullptr;
-        AX_ENGINE_IO_INFO_T *              info   = nullptr;
+        axera_kernel_handle                handle = nullptr;
+        std::unique_ptr<axera_io_info>     info;
         std::vector<AX_ENGINE_IO_BUFFER_T> in;
         std::vector<AX_ENGINE_IO_BUFFER_T> out;
 
         ~df2_kernel() { destroy(); }
         void destroy() {
             if (handle) {
-                AX_ENGINE_DestroyHandle(handle);
+                axera::rt::destroy(handle);
                 handle = nullptr;
-                info   = nullptr;
             }
+            info.reset();
             model.clear();
             in.clear();
             out.clear();
@@ -988,18 +988,18 @@ class qwen4exp final : public model {
             if (!f.read(model.data(), (std::streamsize) sz)) {
                 GGML_ABORT("axera qwen4exp dflash2: failed reading kernel %s\n", path.c_str());
             }
-            int ret = AX_ENGINE_CreateHandle(&handle, model.data(), (AX_U32) sz);
-            if (ret == 0) {
+            handle = axera::rt::load_from_mem(model.data(), sz);
+            bool ok = (handle != nullptr);
+            if (ok) {
                 axera_npu_set_affinity(handle, tag, path.c_str());
+                ok = axera::rt::create_context(handle);
             }
-            if (ret == 0) {
-                ret = AX_ENGINE_CreateContext(handle);
+            if (ok) {
+                info = std::make_unique<axera_io_info>();
+                ok = axera::rt::get_io_info(handle, info.get());
             }
-            if (ret == 0) {
-                ret = AX_ENGINE_GetIOInfo(handle, &info);
-            }
-            if (ret != 0 || !info) {
-                GGML_ABORT("axera qwen4exp dflash2: failed to load %s (%s, 0x%x)\n", tag, path.c_str(), ret);
+            if (!ok || !info) {
+                GGML_ABORT("axera qwen4exp dflash2: failed to load %s (%s)\n", tag, path.c_str());
             }
             in.resize(info->nInputSize);
             out.resize(info->nOutputSize);
@@ -1007,15 +1007,15 @@ class qwen4exp final : public model {
         void run_with(const std::vector<AX_ENGINE_IO_BUFFER_T> & vin,
                       const std::vector<AX_ENGINE_IO_BUFFER_T> & vout,
                       const char * label) const {
-            AX_ENGINE_IO_T io{};
-            io.nInputSize  = (AX_U32) vin.size();
+            axera_io_set io{};
+            io.nInputSize  = (uint32_t) vin.size();
             io.pInputs     = const_cast<AX_ENGINE_IO_BUFFER_T *>(vin.data());
-            io.nOutputSize = (AX_U32) vout.size();
+            io.nOutputSize = (uint32_t) vout.size();
             io.pOutputs    = const_cast<AX_ENGINE_IO_BUFFER_T *>(vout.data());
             axera_timer t(label);
-            const int ret = AX_ENGINE_RunSync(handle, &io);
+            const int ret = axera::rt::run_sync(handle, io);
             if (ret != 0) {
-                GGML_ABORT("axera qwen4exp dflash2: %s AX_ENGINE_RunSync failed (0x%x)\n", label, ret);
+                GGML_ABORT("axera qwen4exp dflash2: %s run_sync failed (0x%x)\n", label, ret);
             }
         }
         void run(const char * label) const {
@@ -2109,6 +2109,7 @@ void qwen4exp::load_weights_from_bin() {
                 got += (size_t) r;
             }
             flush_range(c, (char *) c->vir + p, k);
+            c->release_shadow((char *) c->vir + p, k);
             p += k;
             done += k;
             if (done - last_log >= (1u << 30)) {
@@ -2119,6 +2120,7 @@ void qwen4exp::load_weights_from_bin() {
         }
         if (c->size > n) {
             flush_range(c, (char *) c->vir + n, c->size - n);
+            c->release_shadow((char *) c->vir + n, c->size - n);
         }
         posix_fadvise(bf.fd, (off_t) off, (off_t) n, POSIX_FADV_DONTNEED);
         weights[name] = std::move(c);
@@ -2155,6 +2157,7 @@ void qwen4exp::load_weights_from_gguf(const std::map<std::string, q4e_gguf::tens
             }
             const axera_cmm & c = weights.at(job.name);
             flush_range(c, (uint8_t *) c->vir + job.off, job.bytes);
+            c->release_shadow((uint8_t *) c->vir + job.off, job.bytes);
         }
     });
 
@@ -2760,7 +2763,9 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
                                n, it->second, qsa_max_pages);
                 }
                 const size_t decl = it->second;
-                const size_t alloc = (decl / (size_t) qsa_max_pages) * (size_t) pages_dec;
+                const size_t alloc = axera::rt::copy_backend()
+                    ? decl
+                    : (decl / (size_t) qsa_max_pages) * (size_t) pages_dec;
                 it->second = alloc;
                 if (count) {
                     paged_total_decl += decl;
@@ -2859,9 +2864,10 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
         const size_t gs_b = state_pre_b.at("gdn_state");
         const size_t gc_b = state_pre_b.at("gdn_conv");
         const size_t pl_b = state_pre_b.at("ple_state");
-        pool_gdn_state = axera_cmm_alloc((size_t) n_slots * gs_b);
-        pool_gdn_conv  = axera_cmm_alloc((size_t) n_slots * gc_b);
-        pool_ple_state = axera_cmm_alloc((size_t) n_slots * pl_b);
+        const size_t pool_slots = axera::rt::copy_backend() ? (size_t) std::max(n_slots, 8) : (size_t) n_slots;
+        pool_gdn_state = axera_cmm_alloc(pool_slots * gs_b);
+        pool_gdn_conv  = axera_cmm_alloc(pool_slots * gc_b);
+        pool_ple_state = axera_cmm_alloc(pool_slots * pl_b);
         slots.resize((size_t) n_slots);
         for (int s = 0; s < n_slots; ++s) {
             slots[(size_t) s].gdn_state = axera_cmm_view(pool_gdn_state.get(), (size_t) s * gs_b, gs_b);
@@ -3107,15 +3113,19 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
         const size_t headroom = (size_t) (hr_env && *hr_env ? std::max(0, std::atoi(hr_env)) : (int) default_hr_mib) << 20;
         bool want_ple_cmm = (ple_cmm_mode == PLE_CMM_ON);
         if (ple_cmm_mode == PLE_CMM_AUTO) {
-            size_t remain_b = 0, total_b = 0;
-            axera_cmm_memory(&remain_b, &total_b);
-            if (remain_b >= bytes + headroom) {
-                want_ple_cmm = true;
-                GGML_LOG_INFO("axera qwen4exp: PLE_CMM=auto enabled (need %.2f GiB + %.2f GiB headroom, anonymous free %.2f GiB)\n",
-                              bytes / 1073741824.0, headroom / 1073741824.0, remain_b / 1073741824.0);
+            if (axera::rt::copy_backend()) {
+                GGML_LOG_INFO("axera qwen4exp: PLE_CMM=auto skipped on copy backend (using file-backed PLE)\n");
             } else {
-                GGML_LOG_INFO("axera qwen4exp: PLE_CMM=auto skipped (need %.2f GiB + %.2f GiB headroom, anonymous free %.2f GiB)\n",
-                              bytes / 1073741824.0, headroom / 1073741824.0, remain_b / 1073741824.0);
+                size_t remain_b = 0, total_b = 0;
+                axera_cmm_memory(&remain_b, &total_b);
+                if (remain_b >= bytes + headroom) {
+                    want_ple_cmm = true;
+                    GGML_LOG_INFO("axera qwen4exp: PLE_CMM=auto enabled (need %.2f GiB + %.2f GiB headroom, anonymous free %.2f GiB)\n",
+                                  bytes / 1073741824.0, headroom / 1073741824.0, remain_b / 1073741824.0);
+                } else {
+                    GGML_LOG_INFO("axera qwen4exp: PLE_CMM=auto skipped (need %.2f GiB + %.2f GiB headroom, anonymous free %.2f GiB)\n",
+                                  bytes / 1073741824.0, headroom / 1073741824.0, remain_b / 1073741824.0);
+                }
             }
         }
         if (want_ple_cmm) {
@@ -8096,35 +8106,24 @@ void qwen4exp::run_verify4_loop40(int64_t c0, int src_row, int n_valid, const in
     }
     flush_range(ver4_res[0], seed, ver4_res_b);
 
-    if (ver4_slot_gdn_state >= 0) {
-        const auto & c = state_dec.at("gdn_state");
-        ver4_loop_in[(size_t) ver4_slot_gdn_state].phyAddr = c->phy;
-        ver4_loop_in[(size_t) ver4_slot_gdn_state].pVirAddr = c->vir;
-    }
-    if (ver4_slot_gdn_conv >= 0) {
-        const auto & c = state_dec.at("gdn_conv");
-        ver4_loop_in[(size_t) ver4_slot_gdn_conv].phyAddr = c->phy;
-        ver4_loop_in[(size_t) ver4_slot_gdn_conv].pVirAddr = c->vir;
-    }
-    if (ver4_slot_ple_state >= 0) {
-        const auto & c = state_dec.at("ple_state");
-        ver4_loop_in[(size_t) ver4_slot_ple_state].phyAddr = c->phy;
-        ver4_loop_in[(size_t) ver4_slot_ple_state].pVirAddr = c->vir;
-    }
+    auto rebind_ver4 = [&](int slot, const axera_cmm & c) {
+        if (slot < 0) return;
+        auto & io = ver4_loop_in[(size_t) slot];
+        io.phyAddr  = c->phy;
+        io.pVirAddr = c->vir;
+        io.pDevAddr = c->mem.dev;
+        io.owner    = &c->mem;
+        io.offset   = 0;
+    };
+    rebind_ver4(ver4_slot_gdn_state, state_dec.at("gdn_state"));
+    rebind_ver4(ver4_slot_gdn_conv,  state_dec.at("gdn_conv"));
+    rebind_ver4(ver4_slot_ple_state, state_dec.at("ple_state"));
     if (n_slots > 1) {
         sync_slot_pages_cmm();
     }
     for (int row_slot = 0; row_slot < ver4_rows; ++row_slot) {
-        if (ver4_slot_gdn_state_row[row_slot] >= 0) {
-            const auto & c = ver4_gdn_state_rows[row_slot];
-            ver4_loop_in[(size_t) ver4_slot_gdn_state_row[row_slot]].phyAddr = c->phy;
-            ver4_loop_in[(size_t) ver4_slot_gdn_state_row[row_slot]].pVirAddr = c->vir;
-        }
-        if (ver4_slot_gdn_conv_row[row_slot] >= 0) {
-            const auto & c = ver4_gdn_conv_rows[row_slot];
-            ver4_loop_in[(size_t) ver4_slot_gdn_conv_row[row_slot]].phyAddr = c->phy;
-            ver4_loop_in[(size_t) ver4_slot_gdn_conv_row[row_slot]].pVirAddr = c->vir;
-        }
+        rebind_ver4(ver4_slot_gdn_state_row[row_slot], ver4_gdn_state_rows[row_slot]);
+        rebind_ver4(ver4_slot_gdn_conv_row[row_slot],  ver4_gdn_conv_rows[row_slot]);
     }
     {
         axera_timer tloop("qwen4exp ver_loop40");
@@ -9078,6 +9077,7 @@ void qwen4exp::ensure_df2_ready() {
         });
         close(fd);
         flush_range(df2.npu_bank_cmm, df2.npu_bank_cmm->vir, fbytes);
+        df2.npu_bank_cmm->release_shadow();
         for (auto it = j.at("npu_banks").begin(); it != j.at("npu_banks").end(); ++it) {
             const std::string name = it.key();
             const uint64_t off   = it.value().at("off").get<uint64_t>();
@@ -9148,8 +9148,9 @@ void qwen4exp::ensure_df2_ready() {
     constexpr size_t KV_RING_SLOTS = qwen4exp_dflash2::DF2_KV_SLOTS + 4;  // 2052
     constexpr size_t SZ_DRAFT_KV   = 5ULL * 2 * KV_RING_SLOTS * 128 * 2;
     if (n_slots > 1) {
-        pool_df2_kv_k = axera_cmm_alloc((size_t) n_slots * SZ_DRAFT_KV);
-        pool_df2_kv_v = axera_cmm_alloc((size_t) n_slots * SZ_DRAFT_KV);
+        const size_t df2_kv_slots = axera::rt::copy_backend() ? (size_t) std::max(n_slots, 8) : (size_t) n_slots;
+        pool_df2_kv_k = axera_cmm_alloc(df2_kv_slots * SZ_DRAFT_KV);
+        pool_df2_kv_v = axera_cmm_alloc(df2_kv_slots * SZ_DRAFT_KV);
         for (int s = 0; s < n_slots; ++s) {
             slots[(size_t) s].df2_kv_k = axera_cmm_view(pool_df2_kv_k.get(), (size_t) s * SZ_DRAFT_KV, SZ_DRAFT_KV);
             slots[(size_t) s].df2_kv_v = axera_cmm_view(pool_df2_kv_v.get(), (size_t) s * SZ_DRAFT_KV, SZ_DRAFT_KV);
@@ -9253,10 +9254,11 @@ void qwen4exp::ensure_df2_ready() {
     constexpr size_t SZ_DELTA_G    = 30ULL * 32 * 8 * 4;
     constexpr size_t SZ_DELTA_CONV = 30ULL * 8 * 8192 * 2;
     if (n_slots > 1) {
-        pool_df2_delta_k    = axera_cmm_alloc((size_t) n_slots * 2 * SZ_DELTA_K);
-        pool_df2_delta_u    = axera_cmm_alloc((size_t) n_slots * 2 * SZ_DELTA_U);
-        pool_df2_delta_g    = axera_cmm_alloc((size_t) n_slots * 2 * SZ_DELTA_G);
-        pool_df2_delta_conv = axera_cmm_alloc((size_t) n_slots * 2 * SZ_DELTA_CONV);
+        const size_t df2_delta_slots = axera::rt::copy_backend() ? (size_t) std::max(n_slots, 8) : (size_t) n_slots;
+        pool_df2_delta_k    = axera_cmm_alloc(df2_delta_slots * 2 * SZ_DELTA_K);
+        pool_df2_delta_u    = axera_cmm_alloc(df2_delta_slots * 2 * SZ_DELTA_U);
+        pool_df2_delta_g    = axera_cmm_alloc(df2_delta_slots * 2 * SZ_DELTA_G);
+        pool_df2_delta_conv = axera_cmm_alloc(df2_delta_slots * 2 * SZ_DELTA_CONV);
         for (int sl = 0; sl < n_slots; ++sl) {
             for (int b = 0; b < 2; ++b) {
                 const size_t idx = (size_t) sl * 2 + (size_t) b;
@@ -10699,13 +10701,21 @@ void qwen4exp::run_df2_verify8(int64_t c0, int src_row, int n_valid, const int32
     const int os = df2.out_slot;
     if (df2.v8_slot_gdn_state >= 0) {
         const auto & c = state_dec.at("gdn_state");
-        df2.v8_in[os][(size_t) df2.v8_slot_gdn_state].phyAddr  = c->phy;
-        df2.v8_in[os][(size_t) df2.v8_slot_gdn_state].pVirAddr = c->vir;
+        auto & io = df2.v8_in[os][(size_t) df2.v8_slot_gdn_state];
+        io.phyAddr  = c->phy;
+        io.pVirAddr = c->vir;
+        io.pDevAddr = c->mem.dev;
+        io.owner    = &c->mem;
+        io.offset   = 0;
     }
     if (df2.v8_slot_gdn_conv >= 0) {
         const auto & c = state_dec.at("gdn_conv");
-        df2.v8_in[os][(size_t) df2.v8_slot_gdn_conv].phyAddr  = c->phy;
-        df2.v8_in[os][(size_t) df2.v8_slot_gdn_conv].pVirAddr = c->vir;
+        auto & io = df2.v8_in[os][(size_t) df2.v8_slot_gdn_conv];
+        io.phyAddr  = c->phy;
+        io.pVirAddr = c->vir;
+        io.pDevAddr = c->mem.dev;
+        io.owner    = &c->mem;
+        io.offset   = 0;
     }
     df2.use_cpu_v8_out = false;
     df2.k_verify8.run_with(df2.v8_in[os], df2.v8_out[os], "qwen4exp df2_verify8");
@@ -11565,6 +11575,9 @@ void qwen4exp::rebind_df2_active_slot() {
     auto set_io = [](AX_ENGINE_IO_BUFFER_T & dst, const axera_cmm & c) {
         dst.phyAddr  = c->phy;
         dst.pVirAddr = c->vir;
+        dst.pDevAddr = c->mem.dev;
+        dst.owner    = &c->mem;
+        dst.offset   = 0;
     };
     for (int os = 0; os < 2; ++os) {
         const int ps = 1 - os;
@@ -11648,9 +11661,11 @@ void qwen4exp::switch_slot(int sid) {
     active_slot = sid;
 
     auto repoint = [](axera_cmm & dst, const axera_cmm & src) {
-        dst->phy  = src->phy;
-        dst->vir  = src->vir;
-        dst->size = src->size;
+        dst->mem       = src->mem;
+        dst->mem.owned = false;
+        dst->phy       = src->phy;
+        dst->vir       = src->vir;
+        dst->size      = src->size;
     };
     const slot_ctx & sc = slots[(size_t) sid];
     repoint(state_pre.at("gdn_state"), sc.gdn_state);

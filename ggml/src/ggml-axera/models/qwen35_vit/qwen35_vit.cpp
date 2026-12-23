@@ -13,6 +13,7 @@
 #include "../model.h"
 #include "../../ops/ops.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace axera {
@@ -75,7 +76,7 @@ void qwen35_vit::run(const kernel & k, const std::map<std::string, AX_ENGINE_IO_
     auto bind = [&](const AX_ENGINE_IOMETA_T & m) {
         auto it = io.find(m.pName);
         if (it == io.end() || it->second.nSize < m.nSize) {
-            GGML_ABORT("axera qwen35_vit: %s: IO %s of %u bytes, %u given\n", what, m.pName, m.nSize,
+            GGML_ABORT("axera qwen35_vit: %s: IO %s of %u bytes, %u given\n", what, m.pName.c_str(), (unsigned) m.nSize,
                        it == io.end() ? 0u : it->second.nSize);
         }
         AX_ENGINE_IO_BUFFER_T b = it->second;
