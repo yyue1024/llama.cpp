@@ -20,9 +20,10 @@
 | 阶段 | Commit Hash | 状态 | 标题 | 改动规模 | 回滚 / 开关粒度 |
 | :---: | :--- | :---: | :--- | :--- | :--- |
 | **Base** | `320d29834` | 基线 | `server,axera: fix hybrid prefix cache ...` | — | 上游原始基线（仅 Native） |
-| **Commit 1** | `f5958fc76` | **已提交** | `ggml-axera: add AXCL host runtime backend and model adaptations` | 21 文件 (`+1555 / -786`) | 编译期开关 `-DGGML_AXERA_RT=native\|axcl`（默认 `native`） |
-| **Commit 2** | *(待合入)* | 规划中 | `ggml-axera: enable AXCL async batch execution via axclrtEngineExecuteAsync` | 1 文件 (`core/ax_rt_axcl.cpp`) | 运行时 opt-in：`GGML_AXERA_ASYNC=1` |
-| **Commit 3** | *(待合入)* | 规划中 | `ggml-axera: add opt-in AXCL device-side PLE gather offload for Qwen4` | 3 文件 + 新增卡端算子 `qwen4_ple_kernel.cpp` | 运行时 opt-in：`GGML_AXERA_Q4E_PLE_DEV=1`（默认关闭） |
+| **Commit 1** | `f5958fc76` | **已提交（实机已验证）** | `ggml-axera: add AXCL host runtime backend and model adaptations` | 21 文件 (`+1555 / -786`) | 编译期开关 `-DGGML_AXERA_RT=native\|axcl`（默认 `native`） |
+| **Commit 2** | `489f76f79` | **已提交（实机已验证）** | `ggml-axera: enable AXCL async batch execution via axclrtEngineExecuteAsync` | 2 文件 (`+81 / -11`) | 运行时 opt-in：`GGML_AXERA_ASYNC=1` |
+| **Commit 3** | `da7414f39` | **已提交（实机已验证）** | `ggml-axera: add opt-in AXCL device-side PLE gather offload for Qwen4` | 6 文件 (`+708 / -3`) | 运行时 opt-in：`GGML_AXERA_Q4E_PLE_DEV=1`（默认关闭） |
+| **Commit 4** | `f7b857cac` | **已提交（待上板复测）** | `ggml-axera: prefer axclrtEngineLoadFromHostMem in AXCL load_from_mem` | 2 文件 (`+12 / -1`) | 失败自动回退原 `Malloc+H2D+LoadFromMem`，或 `git revert f7b857cac` |
 
 ---
 
@@ -109,24 +110,47 @@ cmake --build build-axcl --target llama-completion llama-server -j$(nproc)
 
 ---
 
-## 5. 后续规划与关键设计约定
+## 5. 优化提交详细修改逻辑（Commit 2 / 3 / 4）
 
-### 5.1 Commit 2：P0 异步批提交（`GGML_AXERA_ASYNC=1`）
-- **改动范围**：仅 `core/ax_rt_axcl.cpp`（不改动模型层）。
-- **核心逻辑**：补全 `async_enabled()` / `async_batch_add()` / `async_batch_wait()`，使用 `axclrtEngineExecuteAsync` 批量发射子图、统一由 `axclrtSynchronizeStream` 收口，并增加 `stream_mu` 互斥保护与同步失败 `abort()`（防止错误吞没）。
-- **选型说明**：选用 `axclrtEngineExecuteAsync` 而非 `axclrtEngineRunAsync`，因其底层与同步接口共享 `AX_ENGINE_RunSyncV2` 语义，无需重构全部模型的 `AX_ENGINE_STREAM_ACCESS_READ_WRITE` 复用属性。
-
-### 5.2 Commit 3：Opt v3 卡端 PLE 下沉（`GGML_AXERA_Q4E_PLE_DEV=1`）
-- **改动范围**：`core/ax_rt.h`、`core/ax_rt_axcl.cpp`、`models/qwen4exp/qwen4exp.cpp` 及新增卡端 AArch64 自定义算子 `models/qwen4exp/qwen4_ple_kernel.cpp`。
+### 5.1 Commit 2（`489f76f79`）：P0 异步批提交（`GGML_AXERA_ASYNC=1`）
+- **改动范围**：`core/ax_rt_axcl.cpp`、`core/axcl_stubs.cpp`（`+81 / -11`，不改动模型层）。
 - **核心逻辑**：
-  1. 启动时将 Qwen4 20.27 GiB Q8_0 PLE 表按 32 MiB 分块一次性上传常驻卡端 CMM；
-  2. 通过 AXCL `axclrtCpuKernel*` 在卡端 AArch64 CPU 完成查表 + Q8_0→BF16 反量化（bit-exact 等价，不修改 `.gguf` / `.axmodel`）；
-  3. 覆盖单路 Prefill、多并发 Decode/DFlash2（`ple_dev_gather_to_host`）以及多并发 Packed Prefill 直写设备端页缓冲（`ple_dev_gather_page`），消除宿主随机磁盘 IO 与大块 PCIe 往返；
-  4. 默认关闭（opt-in），设置 `GGML_AXERA_Q4E_PLE_DEV=0` 即可免重编一键回滚至原版 Host CPU 路径。
+  1. 补全 `async_enabled()` / `async_batch_add()` / `async_batch_wait()` / `async_batch_delete()` / `async_batch_size()`；
+  2. 通过 `axclrtEngineExecuteAsync` 在 `state().stream` 上连续发射子图、统一由 `axclrtSynchronizeStream` 收口，并增加 `stream_mu` 互斥保护与同步失败 `std::abort()`（防止异步错误被静默吞没）；
+  3. 同步加固 `shutdown()` / `free()` / `destroy()` 中的空 context 保护，并补齐 `axcl_stubs.cpp` 的 `axclrtEngineExecuteAsync` 桩；
+  4. **接口选型说明**：选用 `axclrtEngineExecuteAsync` 而非 `axclrtEngineRunAsync`，因其底层与同步接口共享 `AX_ENGINE_RunSyncV2` 语义，无需重构全部模型的 `AX_ENGINE_STREAM_ACCESS_READ_WRITE` 复用属性。
+
+### 5.2 Commit 3（`da7414f39`）：Opt v3 卡端 PLE 下沉（`GGML_AXERA_Q4E_PLE_DEV=1`）
+- **改动范围**：`core/ax_rt.h`、`core/ax_rt_axcl.cpp`、`core/axcl_stubs.cpp`、`models/qwen4exp/qwen4exp.cpp`，新增 `models/qwen4exp/qwen4_ple_kernel.cpp` 与 `models/qwen4exp/build_ple_kernel_aarch64.sh`（`+708 / -3`）。
+- **核心逻辑**：
+  1. 启动时将 Qwen4 20.27 GiB Q8_0 PLE 表按 64 MiB 顺序分块一次性上传常驻卡端 uncached CMM（规避 Worker 对大表做无谓的 cache invalidate）；
+  2. 通过 AXCL `axclrtCpuKernel*` 在卡端 AArch64 CPU 执行 `qwen4_ple_gather_q8_bf16` 完成查表 + Q8_0→BF16 反量化（bit-exact 等价，不修改 `.gguf` / `.axmodel`，多线程错误状态采用 `std::atomic<int32_t>`）；
+  3. 覆盖全路径：单路 Prefill、多并发 Decode/DFlash2（`ple_dev_gather_to_host` 复用 4 MiB cached 输出缓冲）以及多并发 Packed Prefill 直写设备端页缓冲 `dyn_pre_pages[gp]["ple_embd"]`（`ple_dev_gather_page`，省去大块 PCIe D2H+H2D 往返）；
+  4. **零侵入与回滚**：默认关闭（opt-in），设置 `GGML_AXERA_Q4E_PLE_DEV=0` 即可免重编一键回滚至原版 Host CPU 路径；Native 运行时下 `ple_dev_*` 全为 `inline` 空实现。
+- **卡端算子交叉编译命令**：
+  ```bash
+  AXCL_INC=<AXCL_SDK>/include CROSS_CXX=aarch64-linux-gnu-g++ \
+    ./ggml/src/ggml-axera/models/qwen4exp/build_ple_kernel_aarch64.sh libqwen4_ple_kernel.so
+  ```
 - **AXCL SDK 前置依赖（重要）**：
-  - Commit 3 **不合入**应用层退出段错误（`rc=139`）规避代码；
+  - 本提交**不包含**应用层退出段错误（`rc=139`）规避代码；
   - 该问题根因为 AXCL SDK 中 `axcl::rt::cpu_kernel::registry::instance()`（`axcl/host/runtime/cpu_kernel/registry.cpp`）使用局部静态对象，在 `std::atexit()` 调用 `axclFinalize()` 时触发 LIFO 逆序 Use-After-Destruction；
   - 启用 `GGML_AXERA_Q4E_PLE_DEV=1` 需配套已将 `registry::instance()` 修复为 immortal singleton（heap 分配不析构）的 AXCL SDK。
 
-### 5.3 其他后续可评估优化
-- **模型加载接口升级**：`ax_rt_axcl.cpp::load_from_mem()` 目前采用 `axclrtMalloc + H2D + axclrtEngineLoadFromMem + axclrtFree`，后续可评估切换为 AXCL 内置的 `axclrtEngineLoadFromHostMem`（支持 AX8860 Engine V3 权重原地复用），进一步降低冷启耗时与加载期瞬时 CMM 峰值。
+### 5.3 Commit 4（`f7b857cac`）：模型加载优先使用 `axclrtEngineLoadFromHostMem`
+- **改动范围**：`core/ax_rt_axcl.cpp`、`core/axcl_stubs.cpp`（`+12 / -1`）。
+- **核心逻辑**：
+  1. `load_from_mem()` 优先调用 `axclrtEngineLoadFromHostMem(model, bytes, &k->model_id)`，支持 AX8860 Engine V3 卡端权重原地复用（in-place），消除原手动 `Malloc + H2D + LoadFromMem + Free` 带来的二次拷贝与 2x 加载期瞬时 CMM 峰值；
+  2. 若 `axclrtEngineLoadFromHostMem` 返回非 `AXCL_SUCC`，打印警告并自动回退至原 `axclrtMalloc + H2D + axclrtEngineLoadFromMem + axclrtFree` 路径，保证向下兼容；
+  3. **验证状态**：已完成 AXCL 头文件/Stub 编译验证，冷启提速幅度待上板实测确认。
+
+---
+
+## 6. 推荐运行环境变量（Host + AX8860）
+
+```bash
+export LD_LIBRARY_PATH=/usr/local/axhelix/lib:${LD_LIBRARY_PATH}
+export GGML_AXERA_KERNEL_DIR=/path/to/model/kernels   # 内含 libqwen4_ple_kernel.so
+export GGML_AXERA_ASYNC=1                             # 启用 Commit 2 异步批提交
+export GGML_AXERA_Q4E_PLE_DEV=1                       # 启用 Commit 3 卡端 PLE 下沉（需配套已修复 registry.cpp 的 AXCL SDK）
+```
