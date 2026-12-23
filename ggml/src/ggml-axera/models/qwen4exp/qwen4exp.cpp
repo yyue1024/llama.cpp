@@ -13775,9 +13775,12 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0, bool use_
         axera_timer convert_timer("qwen4exp host_ngram_convert");
         const int first_page = page_base + row_begin / PREFILL_ROWS;
         const int last_page  = page_base + (row_begin + nrows - 1) / PREFILL_ROWS;
-        std::vector<uint32_t> page_idx;
-        page_idx.reserve((size_t) PREFILL_ROWS * (size_t) heads);
+        std::vector<uint32_t> batch_idx;
+        batch_idx.reserve((size_t) nrows * (size_t) heads);
+        std::vector<axera::rt::ple_page_req> page_reqs;
+        page_reqs.reserve((size_t) (last_page - first_page + 1));
         bool dev_ok = true;
+        uint32_t total_batch_rows = 0;
         for (int page = first_page; page <= last_page; ++page) {
             const int page_start = (page - page_base) * PREFILL_ROWS;
             const int r0 = std::max(row_begin, page_start);
@@ -13787,10 +13790,12 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0, bool use_
                 dev_ok = false;
                 break;
             }
-            page_idx.resize((size_t) cnt * (size_t) heads);
+            const uint32_t row_off = total_batch_rows;
+            const size_t old_sz = batch_idx.size();
+            batch_idx.resize(old_sz + (size_t) cnt * (size_t) heads);
             for (int r = 0; r < cnt; ++r) {
                 const int64_t * src = rows_all.data() + (size_t) (r0 - row_begin + r) * (size_t) heads;
-                uint32_t * dst = page_idx.data() + (size_t) r * (size_t) heads;
+                uint32_t * dst = batch_idx.data() + old_sz + (size_t) r * (size_t) heads;
                 for (int h = 0; h < heads; ++h) {
                     if (src[h] < 0 || src[h] >= ple_table->ne[1]) {
                         dev_ok = false;
@@ -13802,14 +13807,21 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0, bool use_
                     break;
                 }
             }
-            axera_cmm * buf = ngram_page_bufs[(size_t) page];
-            if (!axera::rt::ple_dev_gather_page(page_idx.data(), (uint32_t) cnt, (uint32_t) PREFILL_ROWS,
-                                                (*buf)->mem, 0)) {
-                dev_ok = false;
+            if (!dev_ok) {
                 break;
             }
+            axera_cmm * buf = ngram_page_bufs[(size_t) page];
+            axera::rt::ple_page_req req{};
+            req.idx_row_offset = row_off;
+            req.valid_rows     = (uint32_t) cnt;
+            req.pad_rows       = (uint32_t) PREFILL_ROWS;
+            req.dst_mem        = &(*buf)->mem;
+            req.dst_offset     = 0;
+            page_reqs.push_back(req);
+            total_batch_rows += (uint32_t) cnt;
         }
-        if (dev_ok) {
+        if (dev_ok && axera::rt::ple_dev_gather_pages(batch_idx.data(), total_batch_rows,
+                                                      page_reqs.data(), page_reqs.size())) {
             return;
         }
     } else if (!direct_pages && axera::rt::ple_dev_ready() && nrows > 0) {

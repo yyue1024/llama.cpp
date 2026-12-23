@@ -34,8 +34,8 @@ struct axcl_state {
 };
 
 axcl_state & state() {
-    static axcl_state s;
-    return s;
+    static axcl_state * s = new axcl_state();
+    return *s;
 }
 
 void warn(const char * api, axclError ret) {
@@ -566,6 +566,7 @@ struct ple_dev_state {
     void *                dev_host_out = nullptr;
     size_t                table_bytes = 0;
     size_t                idx_cap_bytes = 0;
+    uint32_t              idx_cap_rows = 0;
     size_t                host_out_cap_bytes = 0;
     uint32_t              table_rows = 0;
     uint32_t              row_bytes = 0;
@@ -615,6 +616,7 @@ void ple_dev_shutdown() {
     ps.dev_host_out = nullptr;
     ps.table_bytes = 0;
     ps.idx_cap_bytes = 0;
+    ps.idx_cap_rows = 0;
     ps.host_out_cap_bytes = 0;
 }
 
@@ -651,7 +653,8 @@ bool ple_dev_init(const char * so_path, size_t table_bytes, uint32_t table_rows,
         ps.kern = nullptr;
         return false;
     }
-    const size_t idx_bytes = 256u * (size_t) heads * sizeof(uint32_t);
+    constexpr uint32_t IDX_CAP_ROWS = 4096u;  // up to 16 x 256-row pages per single H2D + sync batch
+    const size_t idx_bytes = (size_t) IDX_CAP_ROWS * (size_t) heads * sizeof(uint32_t);
     if (!check("axclrtMalloc(ple_idx)", axclrtMalloc(&ps.dev_idx, idx_bytes, AXCL_MEM_MALLOC_HUGE_FIRST)) || !ps.dev_idx) {
         axclrtFree(ps.dev_table);
         axclrtDestroyStream(ps.stream);
@@ -677,6 +680,7 @@ bool ple_dev_init(const char * so_path, size_t table_bytes, uint32_t table_rows,
     }
     ps.table_bytes = table_bytes;
     ps.idx_cap_bytes = idx_bytes;
+    ps.idx_cap_rows = IDX_CAP_ROWS;
     ps.host_out_cap_bytes = host_out_bytes;
     ps.table_rows = table_rows;
     ps.row_bytes = row_bytes;
@@ -701,65 +705,144 @@ bool ple_dev_ready() {
     return ple_state().ready;
 }
 
-bool ple_dev_gather_page(const uint32_t * row_indices, uint32_t valid_rows, uint32_t pad_rows,
-                         const memory & dst_mem, size_t dst_offset) {
+bool ple_dev_gather_pages(const uint32_t * row_indices, uint32_t total_rows,
+                          const ple_page_req * pages, size_t n_pages) {
+    if (n_pages == 0) {
+        return true;
+    }
     ple_dev_state & ps = ple_state();
     std::lock_guard<std::mutex> lock(ps.mu);
-    if (!ps.ready || !dst_mem.dev || valid_rows > pad_rows) {
+    if (!ps.ready || !pages) {
         return false;
     }
-    const size_t idx_bytes = (size_t) valid_rows * ps.heads * sizeof(uint32_t);
-    if (idx_bytes > ps.idx_cap_bytes) {
-        return false;
-    }
-    ensure_thread_context();
-    if (idx_bytes > 0) {
-        if (!check("axclrtMemcpyAsync(ple_idx H2D)",
-                   axclrtMemcpyAsync(ps.dev_idx, row_indices, idx_bytes, AXCL_MEMCPY_HOST_TO_DEVICE, ps.stream))) {
+    for (size_t i = 0; i < n_pages; ++i) {
+        const ple_page_req & req = pages[i];
+        if (!req.dst_mem || !req.dst_mem->dev || req.valid_rows > req.pad_rows || req.pad_rows == 0) {
             return false;
         }
+        if (req.valid_rows > 0) {
+            if (!row_indices || req.idx_row_offset > total_rows || req.valid_rows > total_rows - req.idx_row_offset) {
+                return false;
+            }
+            if (req.valid_rows > ps.idx_cap_rows) {
+                return false;
+            }
+        }
     }
-    const uint64_t out_bytes = (uint64_t) pad_rows * ps.heads * ps.index_row * sizeof(uint16_t);
-    axclrtCpuKernelTensor inputs[2]{};
-    inputs[0].devPtr   = ps.dev_table;
-    inputs[0].size     = ps.table_bytes;
-    inputs[0].dataType = AX_ENGINE_DT_UINT8;
-    inputs[0].dimCount = 2;
-    inputs[0].dims[0]  = ps.table_rows;
-    inputs[0].dims[1]  = ps.row_bytes;
+    ensure_thread_context();
+    const size_t row_idx_bytes = (size_t) ps.heads * sizeof(uint32_t);
+    size_t p_idx = 0;
+    while (p_idx < n_pages) {
+        // Pack as many consecutive pages as fit into ps.dev_idx (contiguous in row_indices when possible)
+        size_t chunk_end = p_idx;
+        uint32_t chunk_rows = 0;
+        bool contiguous = true;
+        uint32_t base_row_off = pages[p_idx].idx_row_offset;
+        while (chunk_end < n_pages) {
+            const ple_page_req & req = pages[chunk_end];
+            if (chunk_rows + req.valid_rows > ps.idx_cap_rows) {
+                break;
+            }
+            if (req.valid_rows > 0) {
+                if (chunk_rows == 0) {
+                    base_row_off = req.idx_row_offset;
+                } else if (req.idx_row_offset != base_row_off + chunk_rows) {
+                    contiguous = false;
+                }
+            }
+            chunk_rows += req.valid_rows;
+            ++chunk_end;
+        }
 
-    inputs[1].devPtr   = ps.dev_idx;
-    inputs[1].size     = idx_bytes > 0 ? idx_bytes : sizeof(uint32_t);
-    inputs[1].dataType = AX_ENGINE_DT_UINT32;
-    inputs[1].dimCount = 2;
-    inputs[1].dims[0]  = valid_rows;
-    inputs[1].dims[1]  = ps.heads;
+        if (chunk_rows > 0) {
+            if (contiguous) {
+                const size_t bytes = (size_t) chunk_rows * row_idx_bytes;
+                if (!check("axclrtMemcpyAsync(ple_idx batch H2D)",
+                           axclrtMemcpyAsync(ps.dev_idx,
+                                             row_indices + (size_t) base_row_off * (size_t) ps.heads,
+                                             bytes, AXCL_MEMCPY_HOST_TO_DEVICE, ps.stream))) {
+                    return false;
+                }
+            } else {
+                uint32_t dev_row_off = 0;
+                for (size_t i = p_idx; i < chunk_end; ++i) {
+                    const ple_page_req & req = pages[i];
+                    if (req.valid_rows > 0) {
+                        const size_t bytes = (size_t) req.valid_rows * row_idx_bytes;
+                        if (!check("axclrtMemcpyAsync(ple_idx H2D)",
+                                   axclrtMemcpyAsync((uint8_t *) ps.dev_idx + (size_t) dev_row_off * row_idx_bytes,
+                                                     row_indices + (size_t) req.idx_row_offset * (size_t) ps.heads,
+                                                     bytes, AXCL_MEMCPY_HOST_TO_DEVICE, ps.stream))) {
+                            return false;
+                        }
+                        dev_row_off += req.valid_rows;
+                    }
+                }
+            }
+        }
 
-    axclrtCpuKernelTensor output{};
-    output.devPtr   = (uint8_t *) dst_mem.dev + dst_offset;
-    output.size     = out_bytes;
-    output.dataType = AX_ENGINE_DT_UINT16;
-    output.dimCount = 3;
-    output.dims[0]  = pad_rows;
-    output.dims[1]  = ps.heads;
-    output.dims[2]  = ps.index_row;
+        uint32_t dev_row_off = 0;
+        for (size_t i = p_idx; i < chunk_end; ++i) {
+            const ple_page_req & req = pages[i];
+            const size_t idx_bytes = (size_t) req.valid_rows * row_idx_bytes;
+            const uint64_t out_bytes = (uint64_t) req.pad_rows * ps.heads * ps.index_row * sizeof(uint16_t);
 
-    ple_dev_params p{ valid_rows, pad_rows, ps.heads, ps.index_row, ps.row_bytes, ps.table_rows };
-    axclrtCpuKernelArgs kargs{};
-    kargs.inputCount  = 2;
-    kargs.inputs      = inputs;
-    kargs.outputCount = 1;
-    kargs.outputs     = &output;
-    kargs.params      = &p;
-    kargs.paramsSize  = sizeof(p);
+            axclrtCpuKernelTensor inputs[2]{};
+            inputs[0].devPtr   = ps.dev_table;
+            inputs[0].size     = ps.table_bytes;
+            inputs[0].dataType = AX_ENGINE_DT_UINT8;
+            inputs[0].dimCount = 2;
+            inputs[0].dims[0]  = ps.table_rows;
+            inputs[0].dims[1]  = ps.row_bytes;
 
-    if (!check("axclrtLaunchCpuKernelAsync(ple)", axclrtLaunchCpuKernelAsync(ps.kern, &kargs, ps.stream))) {
-        return false;
-    }
-    if (!check("axclrtSynchronizeStream(ple)", axclrtSynchronizeStream(ps.stream))) {
-        return false;
+            inputs[1].devPtr   = idx_bytes > 0 ? ((uint8_t *) ps.dev_idx + (size_t) dev_row_off * row_idx_bytes) : ps.dev_idx;
+            inputs[1].size     = idx_bytes > 0 ? idx_bytes : sizeof(uint32_t);
+            inputs[1].dataType = AX_ENGINE_DT_UINT32;
+            inputs[1].dimCount = 2;
+            inputs[1].dims[0]  = req.valid_rows;
+            inputs[1].dims[1]  = ps.heads;
+
+            axclrtCpuKernelTensor output{};
+            output.devPtr   = (uint8_t *) req.dst_mem->dev + req.dst_offset;
+            output.size     = out_bytes;
+            output.dataType = AX_ENGINE_DT_UINT16;
+            output.dimCount = 3;
+            output.dims[0]  = req.pad_rows;
+            output.dims[1]  = ps.heads;
+            output.dims[2]  = ps.index_row;
+
+            ple_dev_params p{ req.valid_rows, req.pad_rows, ps.heads, ps.index_row, ps.row_bytes, ps.table_rows };
+            axclrtCpuKernelArgs kargs{};
+            kargs.inputCount  = 2;
+            kargs.inputs      = inputs;
+            kargs.outputCount = 1;
+            kargs.outputs     = &output;
+            kargs.params      = &p;
+            kargs.paramsSize  = sizeof(p);
+
+            if (!check("axclrtLaunchCpuKernelAsync(ple)", axclrtLaunchCpuKernelAsync(ps.kern, &kargs, ps.stream))) {
+                return false;
+            }
+            dev_row_off += req.valid_rows;
+        }
+
+        if (!check("axclrtSynchronizeStream(ple)", axclrtSynchronizeStream(ps.stream))) {
+            return false;
+        }
+        p_idx = chunk_end;
     }
     return true;
+}
+
+bool ple_dev_gather_page(const uint32_t * row_indices, uint32_t valid_rows, uint32_t pad_rows,
+                         const memory & dst_mem, size_t dst_offset) {
+    ple_page_req req{};
+    req.idx_row_offset = 0;
+    req.valid_rows     = valid_rows;
+    req.pad_rows       = pad_rows;
+    req.dst_mem        = &dst_mem;
+    req.dst_offset     = dst_offset;
+    return ple_dev_gather_pages(row_indices, valid_rows, &req, 1);
 }
 
 bool ple_dev_gather_to_host(const uint32_t * row_indices, uint32_t nrows, void * host_dst) {
@@ -822,12 +905,12 @@ bool ple_dev_gather_to_host(const uint32_t * row_indices, uint32_t nrows, void *
         if (!check("axclrtLaunchCpuKernelAsync(ple_host)", axclrtLaunchCpuKernelAsync(ps.kern, &kargs, ps.stream))) {
             return false;
         }
-        if (!check("axclrtSynchronizeStream(ple_host)", axclrtSynchronizeStream(ps.stream))) {
+        if (!check("axclrtMemcpyAsync(ple_host D2H)",
+                   axclrtMemcpyAsync((uint8_t *) host_dst + (size_t) done * row_out_bytes,
+                                     ps.dev_host_out, out_bytes, AXCL_MEMCPY_DEVICE_TO_HOST, ps.stream))) {
             return false;
         }
-        if (!check("axclrtMemcpy(ple_host D2H)",
-                   axclrtMemcpy((uint8_t *) host_dst + (size_t) done * row_out_bytes,
-                                ps.dev_host_out, out_bytes, AXCL_MEMCPY_DEVICE_TO_HOST))) {
+        if (!check("axclrtSynchronizeStream(ple_host)", axclrtSynchronizeStream(ps.stream))) {
             return false;
         }
         done += chunk;

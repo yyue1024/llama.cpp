@@ -110,6 +110,14 @@ void          async_batch_wait(async_batch * batch);
 size_t        async_batch_size(const async_batch * batch);
 
 // AXCL device-side PLE gather offload via axclrtCpuKernel (no-op on native runtime)
+struct ple_page_req {
+    uint32_t       idx_row_offset = 0;  // offset in rows into row_indices
+    uint32_t       valid_rows     = 0;
+    uint32_t       pad_rows       = 0;
+    const memory * dst_mem        = nullptr;
+    size_t         dst_offset     = 0;
+};
+
 #ifdef AXERA_RT_AXCL
 bool ple_dev_init(const char * so_path, size_t table_bytes, uint32_t table_rows,
                   uint32_t row_bytes, uint32_t heads, uint32_t index_row);
@@ -118,6 +126,8 @@ void ple_dev_shutdown();
 bool ple_dev_ready();
 bool ple_dev_gather_page(const uint32_t * row_indices, uint32_t valid_rows, uint32_t pad_rows,
                          const memory & dst_mem, size_t dst_offset);
+bool ple_dev_gather_pages(const uint32_t * row_indices, uint32_t total_rows,
+                          const ple_page_req * pages, size_t n_pages);
 bool ple_dev_gather_to_host(const uint32_t * row_indices, uint32_t nrows, void * host_dst);
 #else
 inline bool ple_dev_init(const char *, size_t, uint32_t, uint32_t, uint32_t, uint32_t) { return false; }
@@ -125,6 +135,7 @@ inline bool ple_dev_upload_chunk(size_t, const void *, size_t) { return false; }
 inline void ple_dev_shutdown() {}
 inline bool ple_dev_ready() { return false; }
 inline bool ple_dev_gather_page(const uint32_t *, uint32_t, uint32_t, const memory &, size_t) { return false; }
+inline bool ple_dev_gather_pages(const uint32_t *, uint32_t, const ple_page_req *, size_t) { return false; }
 inline bool ple_dev_gather_to_host(const uint32_t *, uint32_t, void *) { return false; }
 #endif
 
