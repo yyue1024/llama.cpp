@@ -822,6 +822,7 @@ class qwen4exp final : public model {
     int64_t        rope_context = 0;
     bool           qsa_paged_layout = false;
     int32_t        qsa_max_pages = 0;
+    int32_t        qsa_alloc_pages = 0;
 
     // Context-tiered QSA kernels.  Each tier is a separate compiled image so
     // the paged cache/raw/pooled shapes are exact; the host selects the
@@ -2752,6 +2753,7 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
             GGML_ABORT("axera qwen4exp: -c %lld (%d pages) exceeds compiled paged QSA limit %d pages\n",
                        (long long) context, pages_dec, qsa_max_pages);
         }
+        qsa_alloc_pages = axera::rt::copy_backend() ? qsa_max_pages : pages_dec;
         size_t paged_total_alloc = 0;
         size_t paged_total_decl = 0;
         auto scale_map = [&](std::map<std::string, size_t> & sizes, bool count) {
@@ -3400,7 +3402,7 @@ void qwen4exp::reset_state() {
         size_t used = stride;
         if (is_paged_qsa) {
             try {
-                used = qwen4exp_state::qsa_paged_prefix_bytes(bytes, pages_dec,
+                used = qwen4exp_state::qsa_paged_prefix_bytes(bytes, qsa_alloc_pages,
                                                               std::min<int64_t>(used_cells, context));
             } catch (const std::invalid_argument & err) {
                 GGML_ABORT("axera qwen4exp: %s: %s\n", n.c_str(), err.what());
@@ -3548,13 +3550,13 @@ size_t qwen4exp::state_size(uint32_t flags) const {
             if (partial && name == "qsa_raw_tail") {
                 try {
                     size_t boff = 0;
-                    qwen4exp_state::qsa_paged_active_tail_slice(bytes, pages_dec, used_cells, boff, used);
+                    qwen4exp_state::qsa_paged_active_tail_slice(bytes, qsa_alloc_pages, used_cells, boff, used);
                 } catch (const std::invalid_argument &) {
                     return false;
                 }
             } else if (is_paged_qsa) {
                 try {
-                    used = qwen4exp_state::qsa_paged_prefix_bytes(bytes, pages_dec, used_cells);
+                    used = qwen4exp_state::qsa_paged_prefix_bytes(bytes, qsa_alloc_pages, used_cells);
                 } catch (const std::invalid_argument &) {
                     return false;
                 }
@@ -3678,9 +3680,9 @@ size_t qwen4exp::state_write(void * dst, size_t size, uint32_t flags) {
             size_t used = stride;
             size_t boff = 0;
             if (partial && name == "qsa_raw_tail") {
-                qwen4exp_state::qsa_paged_active_tail_slice(bytes, pages_dec, used_cells, boff, used);
+                qwen4exp_state::qsa_paged_active_tail_slice(bytes, qsa_alloc_pages, used_cells, boff, used);
             } else if (is_paged_qsa) {
-                used = qwen4exp_state::qsa_paged_prefix_bytes(bytes, pages_dec, used_cells);
+                used = qwen4exp_state::qsa_paged_prefix_bytes(bytes, qsa_alloc_pages, used_cells);
             } else if (name == "qsa_cache" || name == "qsa_raw" || name == "qsa_pooled") {
                 used = qwen4exp_state::qsa_prefix_bytes(name, bytes, layers, qsa_pages, used_cells);
             }
@@ -3698,7 +3700,7 @@ size_t qwen4exp::state_write(void * dst, size_t size, uint32_t flags) {
             const axera_cmm & c = state.at(name);
             if (used > 0) {
                 if (n_slots > 1 && is_paged_qsa) {
-                    const size_t page_b = bytes / (size_t) pages_dec;
+                    const size_t page_b = bytes / (size_t) qsa_alloc_pages;
                     if (partial && name == "qsa_raw_tail") {
                         const int64_t lp = used_cells / PAGE;
                         if (lp >= 0 && lp < (int64_t) cur_phys_pages.size()) {
@@ -3863,13 +3865,13 @@ size_t qwen4exp::state_read(const void * src, size_t size, uint32_t flags) {
         size_t expect_off = 0;
         if (blob_partial && name == "qsa_raw_tail") {
             try {
-                qwen4exp_state::qsa_paged_active_tail_slice(bytes, pages_dec, h.cell, expect_off, expect);
+                qwen4exp_state::qsa_paged_active_tail_slice(bytes, qsa_alloc_pages, h.cell, expect_off, expect);
             } catch (const std::invalid_argument &) {
                 return 0;
             }
         } else if (is_paged_qsa) {
             try {
-                expect = qwen4exp_state::qsa_paged_prefix_bytes(bytes, pages_dec, h.cell);
+                expect = qwen4exp_state::qsa_paged_prefix_bytes(bytes, qsa_alloc_pages, h.cell);
             } catch (const std::invalid_argument &) {
                 return 0;
             }
@@ -3911,7 +3913,7 @@ size_t qwen4exp::state_read(const void * src, size_t size, uint32_t flags) {
             continue;
         }
         if (n_slots > 1 && is_paged_qsa_e) {
-            const size_t page_b = (size_t) e.b.total_bytes / (size_t) pages_dec;
+            const size_t page_b = (size_t) e.b.total_bytes / (size_t) qsa_alloc_pages;
             if (blob_partial && std::strcmp(e.b.name, "qsa_raw_tail") == 0) {
                 const int64_t lp = h.cell / PAGE;
                 if (lp >= 0 && lp < (int64_t) cur_phys_pages.size()) {
@@ -11130,9 +11132,9 @@ bool qwen4exp::ensure_slot_pages(int64_t end_cell) {
         const axera_cmm & c_cache = state_dec.at("qsa_cache");
         const axera_cmm & c_idx   = state_dec.at("qsa_index_cache");
         const axera_cmm & c_tail  = state_dec.at("qsa_raw_tail");
-        const size_t pb_cache = state_dec_b.at("qsa_cache")       / (size_t) pages_dec;
-        const size_t pb_idx   = state_dec_b.at("qsa_index_cache") / (size_t) pages_dec;
-        const size_t pb_tail  = state_dec_b.at("qsa_raw_tail")    / (size_t) pages_dec;
+        const size_t pb_cache = state_dec_b.at("qsa_cache")       / (size_t) qsa_alloc_pages;
+        const size_t pb_idx   = state_dec_b.at("qsa_index_cache") / (size_t) qsa_alloc_pages;
+        const size_t pb_tail  = state_dec_b.at("qsa_raw_tail")    / (size_t) qsa_alloc_pages;
         axera_host_pool().run((int64_t) to_zero.size(), [&](int64_t i) {
             const size_t pp = (size_t) to_zero[(size_t) i];
             uint8_t * p0 = (uint8_t *) c_cache->vir + pp * pb_cache;
