@@ -88,8 +88,12 @@ bool gdn_state::state_load(const uint8_t * src) {
         if (!state_zero || had_snapshot) {
             axera_timer tz("state zero");
             for (const axera_cmm * p : { &ST, &CQ, &CK, &CV }) {
-                memset((*p)->vir, 0, (*p)->size);
-                (*p)->flush();
+                if (axera::rt::copy_backend()) {
+                    (*p)->fill_zero();
+                } else {
+                    memset((*p)->vir, 0, (*p)->size);
+                    (*p)->flush();
+                }
             }
         }
         state_zero = true;
@@ -165,7 +169,7 @@ void gdn_state::alloc_pools(int npool, int kl_, int ng) {
     GGML_ASSERT(state_image_b == st_b * ng + 2 * cq_b * ng + cv_b * ng);
 }
 
-AX_ENGINE_IO_BUFFER_T gdn_state::pool_io(const std::string & n, int il) const {
+axera_io_buffer gdn_state::pool_io(const std::string & n, int il) const {
     if (n.rfind("kvs", 0) == 0) {
         const int a = ord[il];
         GGML_ASSERT(kvs_b);
@@ -211,7 +215,7 @@ void gdn_state::bind_decode(const char * who, const manifest & man, params & prm
                             const std::vector<int> & ord, const gdn_pool_io & pool_io) {
     const kernel & dk  = man.get("decode.group");
     const uint32_t csb = dk.in_bytes("cs");
-    auto bank_io = [&](const kernel & k, const io_desc & d, int gi) -> AX_ENGINE_IO_BUFFER_T {
+    auto bank_io = [&](const kernel & k, const io_desc & d, int gi) -> axera_io_buffer {
         auto it = banks.find(d.name.substr(2));
         if (d.name.rfind("k_", 0) != 0 || it == banks.end()) {
             GGML_ABORT("axera %s: %s: unexpected input %s\n", who, k.desc->role.c_str(), d.name.c_str());
@@ -236,7 +240,7 @@ void gdn_state::bind_decode(const char * who, const manifest & man, params & prm
             if (d.name == "head" || d.name == "topk_on" || d.name == "norm_w" || d.name == "w_lm" ||
                 d.name == "s_lm" || d.name == "bias" || d.name == "mul_pos" || d.name == "mul_neg" ||
                 d.name == "temp") {  // a merged head's: bind_head_calls
-                c.in.push_back(AX_ENGINE_IO_BUFFER_T{});
+                c.in.push_back(axera_io_buffer{});
                 continue;
             }
             const axera_cmm * b = d.name == "x" ? &A : d.name == "cs" ? &CS : d.name == "pn" ? &PN : d.name == "mask" ? &MASK : nullptr;
@@ -248,14 +252,14 @@ void gdn_state::bind_decode(const char * who, const manifest & man, params & prm
         for (const auto & d : dk.desc->out) {
             if (d.name == "logits" || d.name == "ids" || d.name == "top_logits" || d.name == "values" ||
                 d.name == "kids" || d.name == "vmax" || d.name == "sumexp") {  // a merged head's: bind_head_calls
-                c.out.push_back(AX_ENGINE_IO_BUFFER_T{});
+                c.out.push_back(axera_io_buffer{});
                 continue;
             }
             c.out.push_back(d.name == "out" ? axera_io(A, d.bytes) : pool_io(d.name, gi * G + atoi(d.name.c_str() + strspn(d.name.c_str(), "abcdefghijklmnopqrstuvwxyz"))));
         }
         // this group's converted parameters, read only through its packs now: freed before the next group's
         // (the load's peak: the packs so far and one group's conversions, not every layer's)
-        std::vector<const std::vector<AX_ENGINE_IO_BUFFER_T> *> live;
+        std::vector<const std::vector<axera_io_buffer> *> live;
         for (int gj = 0; gj <= gi; ++gj) {
             live.push_back(&dec[gj].in);
         }

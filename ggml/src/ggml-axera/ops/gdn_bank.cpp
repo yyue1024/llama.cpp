@@ -218,6 +218,7 @@ axera_cmm gdn_prefill_bank(const gdn_bank_shape & s, const std::map<std::string,
         }
     }
     c->flush();
+    c->release_shadow();
     return c;
 }
 

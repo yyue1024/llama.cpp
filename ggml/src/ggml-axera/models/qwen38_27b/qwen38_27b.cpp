@@ -289,7 +289,7 @@ class qwen38_27b final : public model, public seq_model, gdn_state {
                                   const float * xf, size_t xf_nb1, const int32_t * p4, const std::vector<int> & out_rows,
                                   float * h_out);
 
-    AX_ENGINE_IO_BUFFER_T kv_io(int block, size_t bytes) const;
+    axera_io_buffer kv_io(int block, size_t bytes) const;
 };
 
 void qwen38_27b::init(const std::map<std::string, ggml_tensor *> & t, const ggml_tensor * rope_node, int L_, int H_) {
@@ -366,8 +366,8 @@ void qwen38_27b::init(const std::map<std::string, ggml_tensor *> & t, const ggml
         // partial pages can be active simultaneously; +1 dedicated scratch page isolates padded/dummy KV writes.
         const int slack = axera_n_seq_max() > 1 ? (int) axera_n_seq_max() - 1 : 0;
         kv_pool_pages   = std::min(NBLK - 1, kv_pages + slack);
-        kv_alloc_pages  = kv_pool_pages + 1;
-        kv_scratch_page = kv_alloc_pages - 1;
+        kv_alloc_pages  = axera::rt::copy_backend() ? NBLK : (kv_pool_pages + 1);
+        kv_scratch_page = kv_pool_pages;
         GGML_ASSERT(kv_pool_pages >= 1 && kv_pool_pages < kv_alloc_pages && kv_alloc_pages <= NBLK);
         GGML_ASSERT(kv_scratch_page == kv_pool_pages);
     } else {
@@ -391,8 +391,13 @@ void qwen38_27b::init(const std::map<std::string, ggml_tensor *> & t, const ggml
         // (`verify_*_dyn`, `decode.batch`) address `kv_all` with `kv_layer_stride = kv_alloc_pages` at zero extra CMM.
         KVC.clear();
         KV_ALL = axera_cmm_alloc((size_t) na * kv_alloc);
-        memset(KV_ALL->vir, 0, KV_ALL->size);
-        KV_ALL->flush();
+        if (axera::rt::copy_backend()) {
+            KV_ALL->fill_zero();
+            KV_ALL->release_shadow();
+        } else {
+            memset(KV_ALL->vir, 0, KV_ALL->size);
+            KV_ALL->flush();
+        }
         KVC.resize((size_t) na);
         for (int bi = 0; bi < na; ++bi) {
             KVC[(size_t) bi] = axera_cmm_view(KV_ALL.get(), (size_t) bi * kv_alloc, kv_alloc);
@@ -499,7 +504,7 @@ void qwen38_27b::init(const std::map<std::string, ggml_tensor *> & t, const ggml
     bind_prefill(3, "prefill80");
     bind_prefill(4, "prefill64");
 
-    std::vector<const std::vector<AX_ENGINE_IO_BUFFER_T> *> live;
+    std::vector<const std::vector<axera_io_buffer> *> live;
     for (auto & c : dec) {
         live.push_back(&c.in);
     }
@@ -1176,7 +1181,7 @@ std::shared_ptr<model> make_qwen38_27b(const manifest & m) {
 // a per-block KV pool as the kernels' one paged_kv_cache IO: the declared size is the kernel's (the whole context's
 // pages, as the shipped prefill binds its b3_kv<block>), the pool holds llama.cpp's -c pages (kv_alloc) and the
 // kernels touch only the pages their index tables name
-AX_ENGINE_IO_BUFFER_T qwen38_27b::kv_io(int block, size_t bytes) const {
+axera_io_buffer qwen38_27b::kv_io(int block, size_t bytes) const {
     const axera_cmm & c = KVC[(size_t) block];
     GGML_ASSERT(c && c->size >= kv_alloc);
     return axera_io(c.get(), c->vir, bytes);
@@ -1192,15 +1197,22 @@ void qwen38_27b::init_multislot() {
     const int kernel_slots = (int) (bk.in_bytes("b0_attn_state_in") / ((size_t) ng * st_b));
     const int active_slots = std::max(1, (int) axera_n_seq_max());
     // When active_slots > 1, reserve 1 extra scratch slot so padded verify lanes (n_active < S) never alias a live slot.
-    bdec_max_slots = std::min(kernel_slots, active_slots > 1 ? active_slots + 1 : 1);
+    // Under AXCL copy_backend(), allocate all kernel_slots so device buffer size matches declared IO bytes.
+    bdec_max_slots = axera::rt::copy_backend()
+                         ? kernel_slots
+                         : std::min(kernel_slots, active_slots > 1 ? active_slots + 1 : 1);
     bdec_is_1blk   = bk.find_input("block_index") >= 0;
     bdec_is_dyn    = bk.find_input("kv_all") >= 0;
     GGML_ASSERT(bdec_rows == 8 && bdec_max_slots > 0);
     for (int k = 0; k < 4; ++k) {  // slot-major state / q / k / v pools, zeroed (sized to active -np slots)
         const size_t bytes = (size_t) bdec_max_slots * (size_t) ng * part(k);
         SLOT_ST[k] = axera_cmm_alloc(bytes);
-        memset(SLOT_ST[k]->vir, 0, SLOT_ST[k]->size);
-        SLOT_ST[k]->flush();
+        if (axera::rt::copy_backend()) {
+            SLOT_ST[k]->fill_zero();
+        } else {
+            memset(SLOT_ST[k]->vir, 0, SLOT_ST[k]->size);
+            SLOT_ST[k]->flush();
+        }
     }
     // Rebind shipped prefill page sets into SLOT_ST[0..3] and release the 153 MiB single-sequence pools (ST/CQ/CK/CV).
     bind_prefill_slot(0);
@@ -2170,6 +2182,13 @@ void qwen38_27b::slot_zero(const std::vector<int> & slots) {
     axera_timer tz("slot zero");
     const int  nc = 8;  // the 151 MB state pool in 4 KiB-aligned chunks
     for (const int slot : slots) {
+        if (axera::rt::copy_backend()) {
+            for (int k = 0; k < 4; ++k) {
+                const size_t bytes = (size_t) ng * part(k);
+                SLOT_ST[k]->fill_zero((size_t) slot * bytes, bytes);
+            }
+            continue;
+        }
         const size_t st_bytes = (size_t) ng * st_b;
         const size_t ch       = ((st_bytes + nc - 1) / nc + 4095) & ~size_t(4095);
         axera_host_pool().run((int64_t) nc, [&](int64_t sub) {
@@ -2198,11 +2217,17 @@ void qwen38_27b::slot_copy_state(int slot, bool to_single) {
         const axera_cmm & src = to_single ? SLOT_ST[k] : pool(k);   // the single-sequence pools: the whole pool
         const axera_cmm & dst = to_single ? pool(k) : SLOT_ST[k];   // the slot pools: this slot's part
         const size_t     bytes = (size_t) ng * part(k);
-        char *           s = (char *) src->vir + (to_single ? (size_t) slot * bytes : 0);
-        char *           d = (char *) dst->vir + (to_single ? 0 : (size_t) slot * bytes);
-        src->invalidate(s, bytes);
-        memcpy(d, s, bytes);
-        dst->flush(d, bytes);
+        const size_t     s_off = to_single ? (size_t) slot * bytes : 0;
+        const size_t     d_off = to_single ? 0 : (size_t) slot * bytes;
+        if (axera::rt::copy_backend()) {
+            axera::rt::copy_d2d(dst->mem, d_off, src->mem, s_off, bytes);
+        } else {
+            char * s = (char *) src->vir + s_off;
+            char * d = (char *) dst->vir + d_off;
+            src->invalidate(s, bytes);
+            memcpy(d, s, bytes);
+            dst->flush(d, bytes);
+        }
     }
     state_zero = false;
     cur_set    = -1;
