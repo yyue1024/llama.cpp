@@ -53,7 +53,7 @@ void run(const kernel & k, const io_map & io, const char * what) {
             const AX_ENGINE_IOMETA_T & m  = o ? k.info->pOutputs[i] : k.info->pInputs[i];
             auto                       it = io.find(m.pName);
             if (it == io.end() || it->second.nSize < m.nSize) {
-                GGML_ABORT("axera qwen3_asr: %s: IO %s of %u bytes, %u given\n", what, m.pName, m.nSize,
+                GGML_ABORT("axera qwen3_asr: %s: IO %s of %u bytes, %u given\n", what, m.pName.c_str(), (unsigned) m.nSize,
                            it == io.end() ? 0u : it->second.nSize);
             }
             bufs[i]       = it->second;
