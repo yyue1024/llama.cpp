@@ -217,7 +217,7 @@ struct dflash_model final : model {
         if (it == banks.end()) {
             banks[name]  = axera_cmm_alloc(bytes);
             bank_n[name] = bytes;
-            memset(banks[name]->vir, 0, bytes);
+            if (axera::rt::copy_backend()) { banks[name]->fill_zero(); } else { memset(banks[name]->map(), 0, bytes); }
         } else {
             GGML_ASSERT(bank_n[name] == bytes);
         }
@@ -255,8 +255,8 @@ struct dflash_model final : model {
         axera_cmm & cq = bank(qn, q_total);
         axera_cmm & cs = bank(sn, s_total);
         axera_cmm & cz = bank(zn, z_total);
-        uint8_t *   dq = (uint8_t *) cq->vir + (size_t) li * ql;
-        uint8_t *   ds = (uint8_t *) cs->vir + (size_t) li * sl;
+        uint8_t *   dq = (uint8_t *) cq->map() + (size_t) li * ql;
+        uint8_t *   ds = (uint8_t *) cs->map() + (size_t) li * sl;
 
         float s2 = 1.0f;
         if (w->type == GGML_TYPE_NVFP4) {
@@ -269,7 +269,7 @@ struct dflash_model final : model {
         } else {
             s2 = axera_quantize_nvfp4_slice(w, 0, N, dq, K / 2, ds, K / 16);
         }
-        auto * zf = (float *) ((char *) cz->vir + (size_t) li * zl);
+        auto * zf = (float *) ((char *) cz->map() + (size_t) li * zl);
         const size_t n_floats = zl / sizeof(float);
         for (size_t i = 0; i < n_floats; ++i) {
             zf[i] = s2;
@@ -320,10 +320,10 @@ struct dflash_model final : model {
         axera_cmm & cq = bank(qn, q_bytes);
         axera_cmm & cs = bank(sn, s_bytes);
         axera_cmm & cz = bank(zn, z_bytes);
-        uint8_t *   dq = (uint8_t *) cq->vir + (size_t) li * ql;
-        uint8_t *   ds = (uint8_t *) cs->vir + (size_t) li * sl;
+        uint8_t *   dq = (uint8_t *) cq->map() + (size_t) li * ql;
+        uint8_t *   ds = (uint8_t *) cs->map() + (size_t) li * sl;
         const float s2 = axera_quantize_nvfp4_slice(&tmp, 0, N, dq, K / 2, ds, K / 16);
-        auto *      zf = (float *) ((char *) cz->vir + (size_t) li * zl);
+        auto *      zf = (float *) ((char *) cz->map() + (size_t) li * zl);
         for (size_t i = 0; i < zl / sizeof(float); ++i) {
             zf[i] = s2;
         }
@@ -336,7 +336,7 @@ struct dflash_model final : model {
         GGML_ASSERT(v.size() == (size_t) 4 * (size_t) H);
         GGML_ASSERT(v.size() * sizeof(ggml_bf16_t) == lb);
         axera_cmm & c = bank(bn, total_bytes);
-        ggml_fp32_to_bf16_row(v.data(), (ggml_bf16_t *) ((char *) c->vir + (size_t) li * lb), v.size());
+        ggml_fp32_to_bf16_row(v.data(), (ggml_bf16_t *) ((char *) c->map() + (size_t) li * lb), v.size());
     }
 
     // Pack one layer's 1-D F32 norm weight into stacked [L, W] CMM bank (with optional scalar multiplier).
@@ -350,7 +350,7 @@ struct dflash_model final : model {
             }
         }
         axera_cmm & c = bank(bn, total_bytes);
-        memcpy((char *) c->vir + (size_t) li * lb, v.data(), lb);
+        memcpy((char *) c->map() + (size_t) li * lb, v.data(), lb);
     }
 
     // Pack a single 2-D [N, K] NVFP4 matrix (e.g. LM head) into dedicated CMM buffers.
@@ -368,22 +368,22 @@ struct dflash_model final : model {
         axera_cmm & cz = bank(zn, z_bytes);
         float s2 = 1.0f;
         if (w->type == GGML_TYPE_NVFP4) {
-            axera_copy_nvfp4_slice(w, 0, N, (uint8_t *) cq->vir, K / 2, (uint8_t *) cs->vir, K / 16);
+            axera_copy_nvfp4_slice(w, 0, N, (uint8_t *) cq->map(), K / 2, (uint8_t *) cs->map(), K / 16);
             const ggml_tensor * ws = nv_scale_of(t, w);
             if (!ws) {
                 GGML_ABORT("axera dflash: NVFP4 tensor %s missing .scale sidecar\n", w->name);
             }
             s2 = ((const float *) ws->data)[0];
         } else {
-            s2 = axera_quantize_nvfp4_slice(w, 0, N, (uint8_t *) cq->vir, K / 2, (uint8_t *) cs->vir, K / 16);
+            s2 = axera_quantize_nvfp4_slice(w, 0, N, (uint8_t *) cq->map(), K / 2, (uint8_t *) cs->map(), K / 16);
         }
-        auto * zf = (float *) cz->vir;
+        auto * zf = (float *) cz->map();
         for (size_t i = 0; i < z_bytes / sizeof(float); ++i) {
             zf[i] = s2;
         }
-        cq->flush();
-        cs->flush();
-        cz->flush();
+        cq->sync_to_device();
+        cs->sync_to_device();
+        cz->sync_to_device();
     }
 
     void ensure_geometry() {
@@ -428,8 +428,7 @@ struct dflash_model final : model {
         GGML_ASSERT(B >= 4 && B <= 16 && L >= 1 && H > 0 && PAGES >= 1 && sh_kv[4] == DF_PG);
 
         KV_POOL = axera_cmm_alloc(dk.in_bytes("kv_pool"));
-        memset(KV_POOL->vir, 0, KV_POOL->size);
-        KV_POOL->flush();
+        if (axera::rt::copy_backend()) { KV_POOL->fill_zero(); } else { memset(KV_POOL->map(), 0, KV_POOL->size); KV_POOL->sync_to_device(); }
 
         pending_raw.resize((size_t) B * H);
         pending_pos.resize((size_t) B, 0);
@@ -540,9 +539,9 @@ struct dflash_model final : model {
     }
 
     void fill_rope_f32(const int32_t * pos, int n_valid, int rows, axera_cmm & cos_b, axera_cmm & sin_b) const {
-        fill_rope_f32_at(pos, n_valid, rows, (float *) cos_b->vir, (float *) sin_b->vir);
-        if (!cos_b->nc) cos_b->flush();
-        if (!sin_b->nc) sin_b->flush();
+        fill_rope_f32_at(pos, n_valid, rows, (float *) cos_b->map(), (float *) sin_b->map());
+        cos_b->sync_to_device();
+        sin_b->sync_to_device();
     }
 
     // Bind K/V banks + hidden_norm_w + dflash.ctx_prefill (shared by both branches).
@@ -558,8 +557,8 @@ struct dflash_model final : model {
             std::vector<float> hn = f32_of(it->second);
             GGML_ASSERT((int) hn.size() == H);
             axera_cmm & c = bank("hidden_norm_w", dk.in_bytes("hidden_norm_w"));
-            memcpy(c->vir, hn.data(), hn.size() * sizeof(float));
-            c->flush();
+            memcpy(c->map(), hn.data(), hn.size() * sizeof(float));
+            c->sync_to_device();
         } else {
             bank("hidden_norm_w", dk.in_bytes("hidden_norm_w"));
         }
@@ -583,7 +582,7 @@ struct dflash_model final : model {
         for (const char * n : { "b0_attn_w_k", "b0_attn_w_scale_k", "b0_attn_w_scale2_k", "b0_attn_w_norm_k",
                                 "b0_attn_w_v", "b0_attn_w_scale_v", "b0_attn_w_scale2_v" }) {
             if (banks.count(n)) {
-                banks[n]->flush();
+                banks[n]->sync_to_device();
             }
         }
 
@@ -597,9 +596,9 @@ struct dflash_model final : model {
             PRE_SIN_CTX   = axera_cmm_alloc(pk.in_bytes("sin_ctx"));
             PRE_DONE      = axera_cmm_alloc(pk.out_bytes("done_out"));
             for (int i = 0; i < C_PRE; ++i) {
-                ((int32_t *) PRE_CTX_POS->vir)[i] = i;
+                ((int32_t *) PRE_CTX_POS->map())[i] = i;
             }
-            PRE_CTX_POS->flush();
+            PRE_CTX_POS->sync_to_device();
 
             prefill_call   = {};
             prefill_call.k = &pk;
@@ -677,7 +676,7 @@ struct dflash_model final : model {
                                  "b0_attn_w_zeropoint_o", "b0_mlp_input_permutation", "b0_mlp_w_zp_scale1",
                                  "b0_mlp_w_zp_scale2", "b0_mlp_w_zp_scale3" }) {
             if (dk.find_input(zn) >= 0) {
-                bank(zn, dk.in_bytes(zn))->flush();
+                bank(zn, dk.in_bytes(zn))->sync_to_device();
             }
         }
         // Final RMSNorm + LM Head (may be shared from Target model or draft-local).
@@ -685,8 +684,8 @@ struct dflash_model final : model {
             std::vector<float> ln = f32_of(out_norm_w);
             GGML_ASSERT((int) ln.size() == H);
             axera_cmm & c = bank("lm_norm_weight", dk.in_bytes("lm_norm_weight"));
-            memcpy(c->vir, ln.data(), ln.size() * sizeof(float));
-            c->flush();
+            memcpy(c->map(), ln.data(), ln.size() * sizeof(float));
+            c->sync_to_device();
         }
         if (head_bound != out_w->data) {
             pack_nvfp4_matrix(t, out_w, "lm_head_weight", "lm_head_scale", "lm_head_scale2",
@@ -720,7 +719,8 @@ struct dflash_model final : model {
             }
         }
         for (auto & [n, c] : banks) {
-            c->flush();
+            c->sync_to_device();
+            if (n != "hidden_norm_w") { c->release_shadow(); }
         }
 
         // Allocate runtime IO buffers for dflash.draft (cached CMM with targeted range flushes for strict ARM64 coherency).
@@ -775,7 +775,7 @@ struct dflash_model final : model {
             NOISE_POS->flush();
         }
         for (int i = 0; i < PAGES; ++i) {
-            ((int32_t *) INDICES->vir)[i] = i;
+            ((int32_t *) INDICES->map())[i] = i;
         }
         INDICES->flush();
 
@@ -978,7 +978,7 @@ struct dflash_model final : model {
             }
         });
         std::vector<float> tap_f32((size_t) H * (size_t) H);
-        auto *             s2_out = (float *) FC_SCALE2->vir;
+        auto *             s2_out = (float *) FC_SCALE2->map();
         for (int tap = 0; tap < num_taps; ++tap) {
             for (int r = 0; r < H; ++r) {
                 memcpy(tap_f32.data() + (size_t) r * H,
@@ -996,8 +996,8 @@ struct dflash_model final : model {
             view.nb[2] = view.nb[1] * H;
             view.nb[3] = view.nb[2];
             view.data  = tap_f32.data();
-            uint8_t * dq = (uint8_t *) FC_W->vir + (size_t) tap * (size_t) H * (size_t) (H / 2);
-            uint8_t * ds = (uint8_t *) FC_SCALE->vir + (size_t) tap * (size_t) H * (size_t) (H / 16);
+            uint8_t * dq = (uint8_t *) FC_W->map() + (size_t) tap * (size_t) H * (size_t) (H / 2);
+            uint8_t * ds = (uint8_t *) FC_SCALE->map() + (size_t) tap * (size_t) H * (size_t) (H / 16);
             s2_out[tap]  = axera_quantize_nvfp4_slice(&view, 0, H, dq, H / 2, ds, H / 16);
         }
         FC_W->flush();
@@ -1024,8 +1024,8 @@ struct dflash_model final : model {
             FC_OUT_T8 = axera_cmm_alloc(fk.out_bytes("ctx_raw"));
             fc_call   = {};
             fc_call.k = &fk;
-            fc_call.in.assign(fk.info->nInputSize, AX_ENGINE_IO_BUFFER_T{});
-            fc_call.out.assign(fk.info->nOutputSize, AX_ENGINE_IO_BUFFER_T{});
+            fc_call.in.assign(fk.info->nInputSize, axera_io_buffer{});
+            fc_call.out.assign(fk.info->nOutputSize, axera_io_buffer{});
             fc_call.in[fk.input("fc_w")]      = axera_io(FC_W, exp_w);
             fc_call.in[fk.input("fc_scale")]  = axera_io(FC_SCALE, exp_s);
             fc_call.in[fk.input("fc_scale2")] = axera_io(FC_SCALE2, exp_z);
@@ -1040,8 +1040,8 @@ struct dflash_model final : model {
             FC_OUT_T256 = axera_cmm_alloc(fpk.out_bytes("ctx_raw"));
             fc_pre_call   = {};
             fc_pre_call.k = &fpk;
-            fc_pre_call.in.assign(fpk.info->nInputSize, AX_ENGINE_IO_BUFFER_T{});
-            fc_pre_call.out.assign(fpk.info->nOutputSize, AX_ENGINE_IO_BUFFER_T{});
+            fc_pre_call.in.assign(fpk.info->nInputSize, axera_io_buffer{});
+            fc_pre_call.out.assign(fpk.info->nOutputSize, axera_io_buffer{});
             fc_pre_call.in[fpk.input("dflash_taps")] = axera_io(FC_PRE_TAPS, fpk.in_bytes("dflash_taps"));
             fc_pre_call.in[fpk.input("fc_w")]        = axera_io(FC_W, exp_w);
             fc_pre_call.in[fpk.input("fc_scale")]    = axera_io(FC_SCALE, exp_s);
@@ -1066,7 +1066,7 @@ struct dflash_model final : model {
         if (cmm_ctx) {
             for (int tap = 0; tap < num_taps; ++tap) {
                 auto * p = (ggml_bf16_t *) taps.vir + ((size_t) tap * (size_t) taps.rows_stride + (size_t) row_off) * H;
-                cmm_ctx->invalidate(p, (size_t) n_rows * H * sizeof(ggml_bf16_t));
+                cmm_ctx->sync_from_device(p, (size_t) n_rows * H * sizeof(ggml_bf16_t));
             }
         }
         std::vector<float> x_f32((size_t) n_rows * (size_t) K_enc);
@@ -1146,8 +1146,8 @@ struct dflash_model final : model {
             auto * cmm = (const ggml_backend_axera_buffer_context *) chunk_taps.cmm_ctx;
             fc_pre_call.in[fc_pre_call.k->input("dflash_taps")] = axera_io(cmm, chunk_taps.vir, chunk_taps.bytes);
             fc_pre_call.k->run(fc_pre_call.in, fc_pre_call.out, "dflash fc prefill");
-            FC_OUT_T256->invalidate(FC_OUT_T256->vir, (size_t) live_rows * H * sizeof(ggml_bf16_t));
-            memcpy(out_bf16.data(), FC_OUT_T256->vir, (size_t) live_rows * H * sizeof(ggml_bf16_t));
+            FC_OUT_T256->sync_from_device(FC_OUT_T256->map(), (size_t) live_rows * H * sizeof(ggml_bf16_t));
+            memcpy(out_bf16.data(), FC_OUT_T256->map(), (size_t) live_rows * H * sizeof(ggml_bf16_t));
             return true;
         }
         if (fc_pre_call.k && FC_TAPS > 0 && chunk_taps.tap_slots >= FC_TAPS) {
@@ -1162,26 +1162,26 @@ struct dflash_model final : model {
                     for (int tap = 0; tap < FC_TAPS; ++tap) {
                         const auto * src = (const ggml_bf16_t *) chunk_taps.vir +
                                            ((size_t) tap * (size_t) chunk_taps.rows_stride + (size_t) off) * H;
-                        src_cmm->invalidate(const_cast<ggml_bf16_t *>(src), sub_bytes);
+                        src_cmm->sync_from_device(const_cast<ggml_bf16_t *>(src), sub_bytes);
                     }
                 }
                 axera_host_pool().run(FC_TAPS, [&](int64_t tap) {
                     const auto * src = (const ggml_bf16_t *) chunk_taps.vir +
                                        ((size_t) tap * (size_t) chunk_taps.rows_stride + (size_t) off) * H;
-                    auto *       dst = (ggml_bf16_t *) FC_PRE_TAPS->vir + (size_t) tap * (size_t) FC_PRE_ROWS * H;
+                    auto *       dst = (ggml_bf16_t *) FC_PRE_TAPS->map() + (size_t) tap * (size_t) FC_PRE_ROWS * H;
                     memcpy(dst, src, sub_bytes);
                 });
                 if (sub == FC_PRE_ROWS) {
-                    FC_PRE_TAPS->flush();
+                    FC_PRE_TAPS->sync_to_device();
                 } else {
                     for (int tap = 0; tap < FC_TAPS; ++tap) {
-                        auto * dst = (ggml_bf16_t *) FC_PRE_TAPS->vir + (size_t) tap * (size_t) FC_PRE_ROWS * H;
-                        FC_PRE_TAPS->flush(dst, sub_bytes);
+                        auto * dst = (ggml_bf16_t *) FC_PRE_TAPS->map() + (size_t) tap * (size_t) FC_PRE_ROWS * H;
+                        FC_PRE_TAPS->sync_to_device(dst, sub_bytes);
                     }
                 }
                 fc_pre_call.k->run(fc_pre_call.in, fc_pre_call.out, "dflash fc prefill");
-                FC_OUT_T256->invalidate(FC_OUT_T256->vir, (size_t) sub * H * sizeof(ggml_bf16_t));
-                memcpy(out_bf16.data() + (size_t) off * H, FC_OUT_T256->vir, (size_t) sub * H * sizeof(ggml_bf16_t));
+                FC_OUT_T256->sync_from_device(FC_OUT_T256->map(), (size_t) sub * H * sizeof(ggml_bf16_t));
+                memcpy(out_bf16.data() + (size_t) off * H, FC_OUT_T256->map(), (size_t) sub * H * sizeof(ggml_bf16_t));
             }
             return true;
         }
@@ -1251,12 +1251,12 @@ struct dflash_model final : model {
                     axera_timer tfc("dflash: npu fc");
                     fc_call.k->run(fc_call.in, fc_call.out, "dflash fc");
                 }
-                FC_OUT_T8->invalidate(FC_OUT_T8->vir, (size_t) n_rows * H * sizeof(ggml_bf16_t));
+                FC_OUT_T8->sync_from_device(FC_OUT_T8->map(), (size_t) n_rows * H * sizeof(ggml_bf16_t));
                 if (pcmm) {
                     flush_pending_ctx(seq_id);
                 }
                 if (pn + n_rows <= B) {
-                    memcpy(praw.data() + (size_t) pn * H, FC_OUT_T8->vir, (size_t) n_rows * H * sizeof(ggml_bf16_t));
+                    memcpy(praw.data() + (size_t) pn * H, FC_OUT_T8->map(), (size_t) n_rows * H * sizeof(ggml_bf16_t));
                     for (int i = 0; i < n_rows; ++i) {
                         ppos[(size_t) (pn + i)]         = pos[i];
                         ploc[(size_t) (pn + i) * 2]     = loc2[2 * i];
@@ -1265,7 +1265,7 @@ struct dflash_model final : model {
                     pn += n_rows;
                 } else {
                     flush_pending_ctx(seq_id);
-                    commit_ctx_rows((const ggml_bf16_t *) FC_OUT_T8->vir, pos, loc2.data(), n_rows, seq_id);
+                    commit_ctx_rows((const ggml_bf16_t *) FC_OUT_T8->map(), pos, loc2.data(), n_rows, seq_id);
                 }
                 return true;
             }
@@ -1374,12 +1374,12 @@ struct dflash_model final : model {
         for (int off = 0; off < n_rows; off += C_PRE) {
             const int chunk = std::min(C_PRE, n_rows - off);
             const size_t live_bytes = (size_t) chunk * H * sizeof(ggml_bf16_t);
-            memcpy(PRE_CTX_RAW->vir, raw_bf16 + (size_t) off * H, live_bytes);
+            memcpy(PRE_CTX_RAW->map(), raw_bf16 + (size_t) off * H, live_bytes);
             if (live_bytes < PRE_CTX_RAW->size) {
-                memset((char *) PRE_CTX_RAW->vir + live_bytes, 0, PRE_CTX_RAW->size - live_bytes);
+                memset((char *) PRE_CTX_RAW->map() + live_bytes, 0, PRE_CTX_RAW->size - live_bytes);
             }
-            *(int32_t *) PRE_CTX_VALID->vir = chunk;
-            auto * lp = (int32_t *) PRE_CTX_LOC->vir;
+            *(int32_t *) PRE_CTX_VALID->map() = chunk;
+            auto * lp = (int32_t *) PRE_CTX_LOC->map();
             for (int i = 0; i < C_PRE; ++i) {
                 if (i < chunk) {
                     lp[2 * i]     = loc2[2 * (off + i)];
@@ -1390,9 +1390,9 @@ struct dflash_model final : model {
                 }
             }
             fill_rope_f32(pos + off, chunk, C_PRE, PRE_COS_CTX, PRE_SIN_CTX);
-            PRE_CTX_RAW->flush();
-            PRE_CTX_VALID->flush();
-            PRE_CTX_LOC->flush();
+            PRE_CTX_RAW->sync_to_device();
+            PRE_CTX_VALID->sync_to_device();
+            PRE_CTX_LOC->sync_to_device();
             axera_timer tp("dflash: ctx_prefill");
             prefill_call.k->run(prefill_call.in, prefill_call.out, "dflash ctx_prefill");
         }
@@ -1406,8 +1406,8 @@ struct dflash_model final : model {
             return;
         }
         if (pcmm) {
-            CTX_RAW->invalidate(CTX_RAW->vir, (size_t) pn * H * sizeof(ggml_bf16_t));
-            commit_ctx_rows((const ggml_bf16_t *) CTX_RAW->vir, s_pend_pos(seq_id).data(), s_pend_loc(seq_id).data(), pn, seq_id);
+            CTX_RAW->sync_from_device(CTX_RAW->map(), (size_t) pn * H * sizeof(ggml_bf16_t));
+            commit_ctx_rows((const ggml_bf16_t *) CTX_RAW->map(), s_pend_pos(seq_id).data(), s_pend_loc(seq_id).data(), pn, seq_id);
             pcmm = false;
         } else {
             commit_ctx_rows(s_pend_raw(seq_id).data(), s_pend_pos(seq_id).data(), s_pend_loc(seq_id).data(), pn, seq_id);
@@ -1462,14 +1462,14 @@ struct dflash_model final : model {
                 axera_host_pool().run(chunk, [&](int64_t r) {
                     const float * x = (const float *) ((const char *) inp_target->data + (size_t) (off + r) * inp_target->nb[1]);
                     for (int tap = 0; tap < FC_TAPS; ++tap) {
-                        auto * dst = (ggml_bf16_t *) FC_PRE_TAPS->vir + ((size_t) tap * (size_t) FC_PRE_ROWS + (size_t) r) * H;
+                        auto * dst = (ggml_bf16_t *) FC_PRE_TAPS->map() + ((size_t) tap * (size_t) FC_PRE_ROWS + (size_t) r) * H;
                         ggml_fp32_to_bf16_row(x + (size_t) tap * H, dst, H);
                     }
                 });
-                FC_PRE_TAPS->flush();
+                FC_PRE_TAPS->sync_to_device();
                 fc_pre_call.k->run(fc_pre_call.in, fc_pre_call.out, "dflash fc prefill");
-                FC_OUT_T256->invalidate(FC_OUT_T256->vir, (size_t) chunk * H * sizeof(ggml_bf16_t));
-                memcpy(ctx_bf16.data() + (size_t) off * H, FC_OUT_T256->vir, (size_t) chunk * H * sizeof(ggml_bf16_t));
+                FC_OUT_T256->sync_from_device(FC_OUT_T256->map(), (size_t) chunk * H * sizeof(ggml_bf16_t));
+                memcpy(ctx_bf16.data() + (size_t) off * H, FC_OUT_T256->map(), (size_t) chunk * H * sizeof(ggml_bf16_t));
             }
             if (need_f32_g) {
                 ctx_f32.resize((size_t) n_tok * H);
@@ -1507,7 +1507,7 @@ struct dflash_model final : model {
         // Optional output: inp_g_embeddings = rmsnorm(ctx_raw) * output_norm_enc (LiliCorr).
         if (ggml_tensor * inp_g = names.find("inp_g_embeddings");
             inp_g && (inp_g->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 && inp_g->type == GGML_TYPE_F32) {
-            const float * hnw = (const float *) banks.at("hidden_norm_w")->vir;
+            const float * hnw = (const float *) banks.at("hidden_norm_w")->map();
             axera_host_pool().run(n_tok, [&](int64_t tok) {
                 const float * x = ctx_f32.data() + (size_t) tok * H;
                 float *       y = (float *) ((char *) inp_g->data + (size_t) tok * inp_g->nb[1]);
@@ -1521,7 +1521,7 @@ struct dflash_model final : model {
                 }
             });
             if (ggml_backend_buffer_is_axera(inp_g->buffer)) {
-                ((ggml_backend_axera_buffer_context *) inp_g->buffer->context)->flush(inp_g->data, ggml_nbytes(inp_g));
+                ((ggml_backend_axera_buffer_context *) inp_g->buffer->context)->sync_to_device(inp_g->data, ggml_nbytes(inp_g));
             }
         }
 
@@ -2260,17 +2260,17 @@ struct dflash_model final : model {
             const int64_t pps       = slot_pages();
             const int64_t max_cells = pps * DF_PG;
 
-            auto * nemb   = (ggml_bf16_t *) md.NOISE_EMB->vir;
-            auto * craw   = (ggml_bf16_t *) md.CTX_RAW->vir;
-            auto * cval   = (int32_t *) md.CTX_VALID->vir;
-            auto * cloc   = (int32_t *) md.CTX_LOC->vir;
-            auto * ip     = (int32_t *) md.INDPTR->vir;
-            auto * idx    = (int32_t *) md.INDICES->vir;
-            auto * vlen   = (int32_t *) md.VALID_KV->vir;
-            auto * cos_c  = (float *) md.COS_CTX->vir;
-            auto * sin_c  = (float *) md.SIN_CTX->vir;
-            auto * cos_n  = (float *) md.COS_NOISE->vir;
-            auto * sin_n  = (float *) md.SIN_NOISE->vir;
+            auto * nemb   = (ggml_bf16_t *) md.NOISE_EMB->map();
+            auto * craw   = (ggml_bf16_t *) md.CTX_RAW->map();
+            auto * cval   = (int32_t *) md.CTX_VALID->map();
+            auto * cloc   = (int32_t *) md.CTX_LOC->map();
+            auto * ip     = (int32_t *) md.INDPTR->map();
+            auto * idx    = (int32_t *) md.INDICES->map();
+            auto * vlen   = (int32_t *) md.VALID_KV->map();
+            auto * cos_c  = (float *) md.COS_CTX->map();
+            auto * sin_c  = (float *) md.SIN_CTX->map();
+            auto * cos_n  = (float *) md.COS_NOISE->map();
+            auto * sin_n  = (float *) md.SIN_NOISE->map();
 
             int page_cursor = 0;
             ip[0]           = 0;
@@ -2338,8 +2338,12 @@ struct dflash_model final : model {
                 cval[s]     = pn;
                 if (pn > 0) {
                     if (pcmm) {
-                        CTX_RAW->invalidate(CTX_RAW->vir, (size_t) pn * H * sizeof(ggml_bf16_t));
-                        memcpy(craw_s, CTX_RAW->vir, (size_t) pn * H * sizeof(ggml_bf16_t));
+                        CTX_RAW->sync_from_device(CTX_RAW->map(), (size_t) pn * H * sizeof(ggml_bf16_t));
+                        CTX_RAW->sync_from_device(CTX_RAW->map(), (size_t) pn * H * sizeof(ggml_bf16_t));
+                        CTX_RAW->sync_from_device(CTX_RAW->map(), (size_t) pn * H * sizeof(ggml_bf16_t));
+                        CTX_RAW->sync_from_device(CTX_RAW->map(), (size_t) pn * H * sizeof(ggml_bf16_t));
+                        CTX_RAW->sync_from_device(CTX_RAW->map(), (size_t) pn * H * sizeof(ggml_bf16_t));
+                        memcpy(craw_s, CTX_RAW->map(), (size_t) pn * H * sizeof(ggml_bf16_t));
                     } else {
                         memcpy(craw_s, praw.data(), (size_t) pn * H * sizeof(ggml_bf16_t));
                     }
@@ -2588,9 +2592,9 @@ struct dflash_model final : model {
             auto * cloc = (int32_t *) CTX_LOC->vir;
             if (pn > 0) {
                 if (!pcmm) {
-                    memset(CTX_RAW->vir, 0, CTX_RAW->size);
-                    memcpy(CTX_RAW->vir, praw.data(), (size_t) pn * H * sizeof(ggml_bf16_t));
-                    CTX_RAW->flush();
+                    memset(CTX_RAW->map(), 0, CTX_RAW->size);
+                    memcpy(CTX_RAW->map(), praw.data(), (size_t) pn * H * sizeof(ggml_bf16_t));
+                    CTX_RAW->sync_to_device();
                 }
                 for (int i = 0; i < B; ++i) {
                     if (i < pn) {
@@ -2613,8 +2617,8 @@ struct dflash_model final : model {
             } else {
                 memset(cloc, 0, CTX_LOC->size);
             }
-            CTX_VALID->flush();
-            CTX_LOC->flush();
+            CTX_VALID->sync_to_device();
+            CTX_LOC->sync_to_device();
 
             fill_rope_f32(r_pos, cnt, B, COS_NOISE, SIN_NOISE);
 
@@ -2957,17 +2961,17 @@ struct dflash_model final : model {
             }
 
             if (need_norm_out) {
-                HEAD_X->invalidate(HEAD_X->vir, (size_t) cnt * H * sizeof(ggml_bf16_t));
+                HEAD_X->sync_from_device(HEAD_X->map(), (size_t) cnt * H * sizeof(ggml_bf16_t));
                 for (int r = 0; r < cnt; ++r) {
-                    ggml_bf16_to_fp32_row((const ggml_bf16_t *) HEAD_X->vir + (size_t) r * H,
+                    ggml_bf16_to_fp32_row((const ggml_bf16_t *) HEAD_X->map() + (size_t) r * H,
                                           (float *) ((char *) norm_out->data + (size_t) (beg + r) * norm_out->nb[1]), H);
                 }
             }
 
             const int64_t V_out = logits->ne[0];
             GGML_ASSERT(logits->type == GGML_TYPE_F32 && logits->ne[1] == n_tok);
-            DRAFT_LOGITS->invalidate(DRAFT_LOGITS->vir, (size_t) cnt * (size_t) V_KERN * sizeof(float));
-            const float * src_logits = (const float *) DRAFT_LOGITS->vir;
+            DRAFT_LOGITS->sync_from_device(DRAFT_LOGITS->map(), (size_t) cnt * (size_t) V_KERN * sizeof(float));
+            const float * src_logits = (const float *) DRAFT_LOGITS->map();
             if (V_out == V_KERN && !d2t_t) {
                 axera_host_pool().run(cnt, [&](int64_t r) {
                     memcpy((char *) logits->data + (size_t) (beg + r) * logits->nb[1],
@@ -2992,17 +2996,17 @@ struct dflash_model final : model {
 
         if (fast_dflash2) {
             if (ggml_backend_buffer_is_axera(lattice->buffer)) {
-                ((ggml_backend_axera_buffer_context *) lattice->buffer->context)->flush(
+                ((ggml_backend_axera_buffer_context *) lattice->buffer->context)->sync_to_device(
                     lattice->data, ggml_nbytes(lattice));
             }
             return GGML_STATUS_SUCCESS;
         }
         if (need_norm_out && ggml_backend_buffer_is_axera(norm_out->buffer)) {
-            ((ggml_backend_axera_buffer_context *) norm_out->buffer->context)->flush(
+            ((ggml_backend_axera_buffer_context *) norm_out->buffer->context)->sync_to_device(
                 norm_out->data, ggml_nbytes(norm_out));
         }
         if (ggml_backend_buffer_is_axera(logits->buffer)) {
-            ((ggml_backend_axera_buffer_context *) logits->buffer->context)->flush(logits->data, ggml_nbytes(logits));
+            ((ggml_backend_axera_buffer_context *) logits->buffer->context)->sync_to_device(logits->data, ggml_nbytes(logits));
         }
         int logits_idx = -1;
         for (int i = 0; i < g->n_nodes; ++i) {
