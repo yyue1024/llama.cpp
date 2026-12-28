@@ -462,5 +462,19 @@ size_t async_batch_size(const async_batch * batch) {
     return b ? b->calls.size() : 0;
 }
 
+void sync_to_device_async(const memory & mem, size_t offset, size_t bytes) {
+    sync_to_device(mem, offset, bytes);
+}
+
+void sync_from_device_async(const memory & mem, size_t offset, size_t bytes) {
+    sync_from_device(mem, offset, bytes);
+}
+
+void stream_sync() {}
+
+int run_on_stream(kernel_handle handle, const io_set & io) {
+    return run_sync(handle, io);
+}
+
 }  // namespace rt
 }  // namespace axera

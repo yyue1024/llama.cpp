@@ -151,6 +151,18 @@ struct ggml_backend_axera_buffer_context {
     void invalidate(void * p, size_t n) const { sync_from_device(p, n); }
     void flush() const { sync_to_device(); }
     void invalidate() const { sync_from_device(); }
+    void flush_async(void * p, size_t n) const {
+        if (n && !host_alloc && (!nc || axera::rt::copy_backend())) {
+            axera::rt::sync_to_device_async(mem, off_of(p), n);
+        }
+    }
+    void invalidate_async(void * p, size_t n) const {
+        if (n && !host_alloc && (!nc || axera::rt::copy_backend())) {
+            axera::rt::sync_from_device_async(mem, off_of(p), n);
+        }
+    }
+    void flush_async() const { flush_async(map(), size); }
+    void invalidate_async() const { invalidate_async(map(), size); }
 
     void release_shadow(void * p, size_t n) const { if (n) axera::rt::release_shadow(mem, off_of(p), n); }
     void release_shadow(size_t off, size_t n) const { if (n) axera::rt::release_shadow(mem, off, n); }

@@ -540,8 +540,8 @@ struct dflash_model final : model {
 
     void fill_rope_f32(const int32_t * pos, int n_valid, int rows, axera_cmm & cos_b, axera_cmm & sin_b) const {
         fill_rope_f32_at(pos, n_valid, rows, (float *) cos_b->map(), (float *) sin_b->map());
-        cos_b->sync_to_device();
-        sin_b->sync_to_device();
+        cos_b->flush_async();
+        sin_b->flush_async();
     }
 
     // Bind K/V banks + hidden_norm_w + dflash.ctx_prefill (shared by both branches).
@@ -2393,12 +2393,12 @@ struct dflash_model final : model {
             }
             for (axera_cmm * b : { &md.NOISE_EMB, &md.CTX_RAW, &md.CTX_VALID, &md.CTX_LOC, &md.INDPTR, &md.INDICES,
                                    &md.VALID_KV, &md.COS_CTX, &md.SIN_CTX, &md.COS_NOISE, &md.SIN_NOISE }) {
-                (*b)->flush();
+                (*b)->flush_async();
             }
             {
                 const char * tag = S == 8 ? "dflash: npu draft 8x8" : "dflash: npu draft 4x8";
                 axera_timer tn(tag);
-                md.call.k->run(md.call.in, md.call.out, tag);
+                md.call.k->run_async(md.call.in, md.call.out, tag);
             }
             const char * sel_tag = S == 8 ? "dflash2: fast selector 8x8 (cpu)" : "dflash2: fast selector 4x8 (cpu)";
             axera_timer   tsel(sel_tag);
@@ -2408,12 +2408,13 @@ struct dflash_model final : model {
             const int     M              = n_active * n_pos_per_slot;
             const int     active_rows    = md.is_opt ? M : (n_active * B);
             if (md.is_opt) {
-                md.SEL_HIDDEN_OUT->invalidate(md.SEL_HIDDEN_OUT->vir, (size_t) M * (size_t) R * sizeof(float));
+                md.SEL_HIDDEN_OUT->invalidate_async(md.SEL_HIDDEN_OUT->vir, (size_t) M * (size_t) R * sizeof(float));
             } else {
-                md.HEAD_X->invalidate(md.HEAD_X->vir, (size_t) active_rows * (size_t) H * sizeof(ggml_bf16_t));
+                md.HEAD_X->invalidate_async(md.HEAD_X->vir, (size_t) active_rows * (size_t) H * sizeof(ggml_bf16_t));
             }
-            md.TOPK_VALS->invalidate(md.TOPK_VALS->vir, (size_t) active_rows * TOP_K * sizeof(float));
-            md.TOPK_IDS->invalidate(md.TOPK_IDS->vir, (size_t) active_rows * TOP_K * sizeof(int32_t));
+            md.TOPK_VALS->invalidate_async(md.TOPK_VALS->vir, (size_t) active_rows * TOP_K * sizeof(float));
+            md.TOPK_IDS->invalidate_async(md.TOPK_IDS->vir, (size_t) active_rows * TOP_K * sizeof(int32_t));
+            axera::rt::stream_sync();
             const auto * all_hx = md.is_opt ? nullptr : (const ggml_bf16_t *) md.HEAD_X->vir;
             const auto * npu_tv = (const float *) md.TOPK_VALS->vir;
             const auto * npu_ti = (const int32_t *) md.TOPK_IDS->vir;
@@ -2561,10 +2562,10 @@ struct dflash_model final : model {
                 if (r > dirty_hi) dirty_hi = r;
             }
             if (!cache_hit) {
-                NOISE_EMB->flush();
+                NOISE_EMB->flush_async();
             } else if (dirty_hi >= dirty_lo) {
-                NOISE_EMB->flush((char *) NOISE_EMB->vir + (size_t) dirty_lo * row_bytes,
-                                 (size_t) (dirty_hi - dirty_lo + 1) * row_bytes);
+                NOISE_EMB->flush_async((char *) NOISE_EMB->vir + (size_t) dirty_lo * row_bytes,
+                                       (size_t) (dirty_hi - dirty_lo + 1) * row_bytes);
             }
 
             auto & pn   = s_pend_n(seq_id);
@@ -2594,7 +2595,7 @@ struct dflash_model final : model {
                 if (!pcmm) {
                     memset(CTX_RAW->map(), 0, CTX_RAW->size);
                     memcpy(CTX_RAW->map(), praw.data(), (size_t) pn * H * sizeof(ggml_bf16_t));
-                    CTX_RAW->sync_to_device();
+                    CTX_RAW->flush_async();
                 }
                 for (int i = 0; i < B; ++i) {
                     if (i < pn) {
@@ -2617,8 +2618,8 @@ struct dflash_model final : model {
             } else {
                 memset(cloc, 0, CTX_LOC->size);
             }
-            CTX_VALID->sync_to_device();
-            CTX_LOC->sync_to_device();
+            CTX_VALID->flush_async();
+            CTX_LOC->flush_async();
 
             fill_rope_f32(r_pos, cnt, B, COS_NOISE, SIN_NOISE);
 
@@ -2650,23 +2651,24 @@ struct dflash_model final : model {
             if (fast_cpu) {
                 const size_t idx_bytes = std::min<size_t>(
                     INDICES->size, std::max<size_t>(64, (size_t) hist_pages * sizeof(int32_t)));
-                INDICES->flush(INDICES->vir, idx_bytes);
+                INDICES->flush_async(INDICES->vir, idx_bytes);
             } else {
-                INDICES->flush();
+                INDICES->flush_async();
             }
-            INDPTR->flush();
-            VALID_KV->flush();
+            INDPTR->flush_async();
+            VALID_KV->flush_async();
 
             {
                 axera_timer tn("dflash: npu draft");
-                draft_call.k->run(draft_call.in, draft_call.out, "dflash draft");
+                draft_call.k->run_async(draft_call.in, draft_call.out, "dflash draft");
             }
             pn   = 0;
             pcmm = false;
 
             if (runs.size() == 1 && dflash_bridge_greedy_draft() && cnt > 1) {
                 const int id_n = draft_is_opt ? (cnt - 1) : cnt;
-                DRAFT_IDS->invalidate(DRAFT_IDS->vir, (size_t) id_n * sizeof(int32_t));
+                DRAFT_IDS->invalidate_async(DRAFT_IDS->vir, (size_t) id_n * sizeof(int32_t));
+                axera::rt::stream_sync();
                 const auto *         raw_ids = (const int32_t *) DRAFT_IDS->vir;
                 const int64_t        V_out   = logits->ne[0];
                 std::vector<int32_t> out_ids((size_t) (cnt - 1));
@@ -2689,20 +2691,21 @@ struct dflash_model final : model {
                 const int     n_pos = cnt - 1;
                 const bool use_npu_topk = has_draft_topk && (TOPK_K == TOP_K);
                 if (draft_is_opt) {
-                    SEL_HIDDEN_OUT->invalidate(SEL_HIDDEN_OUT->vir, (size_t) n_pos * (size_t) R * sizeof(float));
-                    DRAFT_TOPK_VALS->invalidate(DRAFT_TOPK_VALS->vir, (size_t) n_pos * TOP_K * sizeof(float));
-                    DRAFT_TOPK_IDS->invalidate(DRAFT_TOPK_IDS->vir, (size_t) n_pos * TOP_K * sizeof(int32_t));
+                    SEL_HIDDEN_OUT->invalidate_async(SEL_HIDDEN_OUT->vir, (size_t) n_pos * (size_t) R * sizeof(float));
+                    DRAFT_TOPK_VALS->invalidate_async(DRAFT_TOPK_VALS->vir, (size_t) n_pos * TOP_K * sizeof(float));
+                    DRAFT_TOPK_IDS->invalidate_async(DRAFT_TOPK_IDS->vir, (size_t) n_pos * TOP_K * sizeof(int32_t));
                 } else {
-                    HEAD_X->invalidate((char *) HEAD_X->vir + (size_t) H * sizeof(ggml_bf16_t),
+                    HEAD_X->invalidate_async((char *) HEAD_X->vir + (size_t) H * sizeof(ggml_bf16_t),
                                        (size_t) n_pos * (size_t) H * sizeof(ggml_bf16_t));
                     if (use_npu_topk) {
-                        DRAFT_TOPK_VALS->invalidate(DRAFT_TOPK_VALS->vir, (size_t) cnt * TOP_K * sizeof(float));
-                        DRAFT_TOPK_IDS->invalidate(DRAFT_TOPK_IDS->vir, (size_t) cnt * TOP_K * sizeof(int32_t));
+                        DRAFT_TOPK_VALS->invalidate_async(DRAFT_TOPK_VALS->vir, (size_t) cnt * TOP_K * sizeof(float));
+                        DRAFT_TOPK_IDS->invalidate_async(DRAFT_TOPK_IDS->vir, (size_t) cnt * TOP_K * sizeof(int32_t));
                     } else {
                         const size_t row_b = (size_t) V_KERN * sizeof(float);
-                        DRAFT_LOGITS->invalidate((char *) DRAFT_LOGITS->vir + row_b, (size_t) n_pos * row_b);
+                        DRAFT_LOGITS->invalidate_async((char *) DRAFT_LOGITS->vir + row_b, (size_t) n_pos * row_b);
                     }
                 }
+                axera::rt::stream_sync();
                 const float *       all_logits = has_draft_logits ? (const float *) DRAFT_LOGITS->vir : nullptr;
                 const float *       npu_tv     = use_npu_topk ? (const float *) DRAFT_TOPK_VALS->vir : nullptr;
                 const int32_t *     npu_ti     = use_npu_topk ? (const int32_t *) DRAFT_TOPK_IDS->vir : nullptr;

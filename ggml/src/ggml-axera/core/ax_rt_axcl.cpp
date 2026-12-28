@@ -29,6 +29,7 @@ struct axcl_state {
     int           device_id = 0;
     axclrtContext context = nullptr;
     axclrtStream  stream = nullptr;
+    bool          stream_pending = false;
     std::mutex    mu;
     std::mutex    stream_mu;
 };
@@ -247,10 +248,30 @@ void * map(const memory & mem, size_t offset) {
     return (char *) mem.host + offset;
 }
 
+void stream_sync() {
+    axcl_state & s = state();
+    if (!s.stream_ready || !s.stream) {
+        return;
+    }
+    ensure_thread_context();
+    std::lock_guard<std::mutex> slock(s.stream_mu);
+    if (!s.stream_pending) {
+        return;
+    }
+    const axclError ret = axclrtSynchronizeStream(s.stream);
+    s.stream_pending = false;
+    if (ret != AXCL_SUCC) {
+        warn("axclrtSynchronizeStream", ret);
+        fprintf(stderr, "axera axcl: fatal async stream sync error 0x%x; aborting\n", (unsigned) ret);
+        std::abort();
+    }
+}
+
 void release_shadow(const memory & mem, size_t offset, size_t bytes) {
     if (!bytes || !mem.host || !mem.shadow) {
         return;
     }
+    stream_sync();
     const size_t ps = page_size();
     const uintptr_t base = (uintptr_t) mem.host + offset;
     const uintptr_t end  = base + bytes;
@@ -270,10 +291,47 @@ void sync_to_device(const memory & mem, size_t offset, size_t bytes) {
                                             AXCL_MEMCPY_HOST_TO_DEVICE));
 }
 
+void sync_to_device_async(const memory & mem, size_t offset, size_t bytes) {
+    if (!bytes || !mem.host || !mem.dev) {
+        return;
+    }
+    axcl_state & s = state();
+    if (async_enabled() && s.stream_ready && s.stream) {
+        ensure_thread_context();
+        std::lock_guard<std::mutex> slock(s.stream_mu);
+        if (check("axclrtMemcpyAsync(H2D)",
+                  axclrtMemcpyAsync((char *) mem.dev + offset, (const char *) mem.host + offset, bytes,
+                                    AXCL_MEMCPY_HOST_TO_DEVICE, s.stream))) {
+            s.stream_pending = true;
+            return;
+        }
+    }
+    sync_to_device(mem, offset, bytes);
+}
+
+void sync_from_device_async(const memory & mem, size_t offset, size_t bytes) {
+    if (!bytes || !mem.host || !mem.dev) {
+        return;
+    }
+    axcl_state & s = state();
+    if (async_enabled() && s.stream_ready && s.stream) {
+        ensure_thread_context();
+        std::lock_guard<std::mutex> slock(s.stream_mu);
+        if (check("axclrtMemcpyAsync(D2H)",
+                  axclrtMemcpyAsync((char *) mem.host + offset, (const char *) mem.dev + offset, bytes,
+                                    AXCL_MEMCPY_DEVICE_TO_HOST, s.stream))) {
+            s.stream_pending = true;
+            return;
+        }
+    }
+    sync_from_device(mem, offset, bytes);
+}
+
 void sync_from_device(const memory & mem, size_t offset, size_t bytes) {
     if (!bytes || !mem.host || !mem.dev) {
         return;
     }
+    stream_sync();
     ensure_thread_context();
     check("axclrtMemcpy(D2H)", axclrtMemcpy((char *) mem.host + offset, (const char *) mem.dev + offset, bytes,
                                             AXCL_MEMCPY_DEVICE_TO_HOST));
@@ -283,6 +341,7 @@ void copy_d2d(const memory & dst, size_t dst_offset, const memory & src, size_t 
     if (!bytes || !dst.dev || !src.dev) {
         return;
     }
+    stream_sync();
     ensure_thread_context();
     check("axclrtMemcpy(D2D)", axclrtMemcpy((char *) dst.dev + dst_offset, (const char *) src.dev + src_offset, bytes,
                                             AXCL_MEMCPY_DEVICE_TO_DEVICE));
@@ -292,6 +351,7 @@ void fill(const memory & mem, size_t offset, size_t bytes, int value) {
     if (!bytes || !mem.dev) {
         return;
     }
+    stream_sync();
     ensure_thread_context();
     check("axclrtMemset", axclrtMemset((char *) mem.dev + offset, (uint8_t) value, bytes));
     if (!mem.host) {
@@ -438,10 +498,52 @@ bool get_affinity(kernel_handle handle, uint32_t * mask) {
     return true;
 }
 
+int run_on_stream(kernel_handle handle, const io_set & io) {
+    auto * k = as_kernel(handle);
+    if (!k || !k->binding) {
+        return -1;
+    }
+    axcl_state & s = state();
+    if (!async_enabled() || !s.stream_ready || !s.stream) {
+        return run_sync(handle, io);
+    }
+    ensure_thread_context();
+    std::lock_guard<std::mutex> lock(k->mu);
+    for (uint32_t i = 0; i < io.nInputSize; ++i) {
+        const io_buffer & b = io.pInputs[i];
+        if (!check("axclrtEngineSetInputBufferByIndex",
+                   axclrtEngineSetInputBufferByIndex(k->binding, i, b.pDevAddr, b.bytes))) {
+            return -1;
+        }
+    }
+    for (uint32_t i = 0; i < io.nOutputSize; ++i) {
+        const io_buffer & b = io.pOutputs[i];
+        if (!check("axclrtEngineSetOutputBufferByIndex",
+                   axclrtEngineSetOutputBufferByIndex(k->binding, i, b.pDevAddr, b.bytes))) {
+            return -1;
+        }
+    }
+    std::lock_guard<std::mutex> slock(s.stream_mu);
+    if (!check("axclrtEngineExecuteAsync",
+               axclrtEngineExecuteAsync(k->model_id, k->context_id, 0, k->binding, s.stream))) {
+        return -1;
+    }
+    s.stream_pending = true;
+    return 0;
+}
+
 int run_sync(kernel_handle handle, const io_set & io) {
     auto * k = as_kernel(handle);
     if (!k || !k->binding) {
         return -1;
+    }
+    axcl_state & s = state();
+    if (async_enabled() && s.stream_ready && s.stream && s.stream_pending) {
+        if (run_on_stream(handle, io) != 0) {
+            return -1;
+        }
+        stream_sync();
+        return 0;
     }
     ensure_thread_context();
     std::lock_guard<std::mutex> lock(k->mu);
@@ -492,6 +594,7 @@ void async_batch_wait(async_batch * batch) {
         ensure_thread_context();
         std::lock_guard<std::mutex> slock(state().stream_mu);
         const axclError ret = axclrtSynchronizeStream(state().stream);
+        state().stream_pending = false;
         if (ret != AXCL_SUCC) {
             warn("axclrtSynchronizeStream", ret);
             fprintf(stderr, "axera axcl: fatal async stream sync error 0x%x; aborting\n", (unsigned) ret);

@@ -83,6 +83,9 @@ void free(memory * mem);
 void * map(const memory & mem, size_t offset = 0);
 void   sync_to_device(const memory & mem, size_t offset, size_t bytes);
 void   sync_from_device(const memory & mem, size_t offset, size_t bytes);
+void   sync_to_device_async(const memory & mem, size_t offset, size_t bytes);
+void   sync_from_device_async(const memory & mem, size_t offset, size_t bytes);
+void   stream_sync();
 void   copy_d2d(const memory & dst, size_t dst_offset, const memory & src, size_t src_offset, size_t bytes);
 void   fill(const memory & mem, size_t offset, size_t bytes, int value);
 void   release_shadow(const memory & mem, size_t offset, size_t bytes);
@@ -96,6 +99,7 @@ bool          get_io_info(kernel_handle handle, io_info * out);
 bool          set_affinity(kernel_handle handle, uint32_t mask);
 bool          get_affinity(kernel_handle handle, uint32_t * mask);
 int           run_sync(kernel_handle handle, const io_set & io);
+int           run_on_stream(kernel_handle handle, const io_set & io);
 
 // asynchronous native batches; the AXCL backend reports false and runs synchronously
 bool async_enabled();

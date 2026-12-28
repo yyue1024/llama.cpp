@@ -82,6 +82,8 @@ struct kernel {
     size_t out_bytes(const std::string & name) const { return info->pOutputs[output(name)].nSize; }
     // one call; aborts with `what` and the IO on failure
     void run(std::vector<axera_io_buffer> & in, std::vector<axera_io_buffer> & out, const char * what) const;
+    // enqueue on runtime async stream (caller must follow with axera::rt::stream_sync() before reading outputs)
+    void run_async(std::vector<axera_io_buffer> & in, std::vector<axera_io_buffer> & out, const char * what) const;
 };
 
 // dependent calls submitted together and waited for once (async; each call runs after the one before it, as the

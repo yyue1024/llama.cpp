@@ -123,6 +123,17 @@ int kernel::output(const std::string & name) const {
     return i;
 }
 
+void kernel::run_async(std::vector<axera_io_buffer> & in, std::vector<axera_io_buffer> & out,
+                       const char * what) const {
+    GGML_ASSERT(in.size() == info->nInputSize && out.size() == info->nOutputSize);
+    axera_thermal_guard();
+    axera_io_set io{ in.data(), (uint32_t) in.size(), out.data(), (uint32_t) out.size() };
+    const int ret = rt::run_on_stream(handle, io);
+    if (ret != 0) {
+        npu_fail(*this, io, ret, "run_on_stream", what);
+    }
+}
+
 void kernel::run(std::vector<axera_io_buffer> & in, std::vector<axera_io_buffer> & out,
                  const char * what) const {
     GGML_ASSERT(in.size() == info->nInputSize && out.size() == info->nOutputSize);
