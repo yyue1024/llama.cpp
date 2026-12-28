@@ -1472,8 +1472,9 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
                 tk.stop();
             }
         }
-        h4.ids->sync_from_device(h4.ids->map(), (size_t) r_live * sizeof(int32_t));
-        h4.top->sync_from_device(h4.top->map(), (size_t) r_live * sizeof(float));
+        h4.ids->invalidate_async(h4.ids->map(), (size_t) r_live * sizeof(int32_t));
+        h4.top->invalidate_async(h4.top->map(), (size_t) r_live * sizeof(float));
+        axera::rt::stream_sync();
         memcpy(pids.data() + r0, h4.ids->map(), (size_t) r_live * sizeof(int32_t));
         memcpy(pvals.data() + r0, h4.top->map(), (size_t) r_live * sizeof(float));
     }
