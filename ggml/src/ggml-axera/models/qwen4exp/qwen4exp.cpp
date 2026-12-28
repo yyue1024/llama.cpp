@@ -6656,6 +6656,7 @@ void qwen4exp::init_dec_head_nvfp4(bool rebind_from_df2) {
                     return;
                 }
                 flush_range(buf, buf->vir, total);
+                buf->release_shadow();
                 nvfp4_head.own_bank_cmm = std::move(buf);
                 nvfp4_head.lm_w_b       = qb;
                 nvfp4_head.lm_s_b       = sb;
@@ -6736,6 +6737,7 @@ void qwen4exp::init_dec_head_nvfp4(bool rebind_from_df2) {
         }
         close(fd);
         flush_range(buf, buf->vir, total);
+        buf->release_shadow();
         nvfp4_head.own_bank_cmm = std::move(buf);
         nvfp4_head.lm_w_b  = sp[0].bytes;
         nvfp4_head.lm_s_b  = sp[1].bytes;
@@ -9125,6 +9127,11 @@ void qwen4exp::ensure_df2_ready() {
             }
         }
         df2.npu_bank_cmm = axera_cmm_try_alloc_raw(fbytes);
+        if (!df2.npu_bank_cmm && axera::rt::ple_dev_ready()) {
+            GGML_LOG_WARN("axera qwen4exp dflash2: releasing PLE_DEV (dflash2 npu_bank_cmm alloc failed; retrying)\n");
+            axera::rt::ple_dev_shutdown();
+            df2.npu_bank_cmm = axera_cmm_try_alloc_raw(fbytes);
+        }
         if (!df2.npu_bank_cmm && (ple_cmm || !ple_cmm_slabs.empty())) {
             release_ple_cmm("dflash2 npu_bank_cmm alloc failed; retrying");
             df2.npu_bank_cmm = axera_cmm_try_alloc_raw(fbytes);
