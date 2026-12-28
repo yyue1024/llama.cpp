@@ -231,11 +231,11 @@ ggml_status minicpm_ocr_vit_full::compute(ggml_cgraph * g) {
     std::vector<AX_ENGINE_IO_BUFFER_T> in(k.info->nInputSize), outs(k.info->nOutputSize);
     for (uint32_t i = 0; i < k.info->nInputSize; ++i) {
         const AX_ENGINE_IOMETA_T & m = k.info->pInputs[i];
-        in[i] = axera_io(io(m.pName), m.nSize);
+        in[i] = axera_io(io(m.pName.c_str()), m.nSize);
     }
     for (uint32_t i = 0; i < k.info->nOutputSize; ++i) {
         const AX_ENGINE_IOMETA_T & m = k.info->pOutputs[i];
-        outs[i] = axera_io(io(m.pName, true), m.nSize);
+        outs[i] = axera_io(io(m.pName.c_str(), true), m.nSize);
     }
     {
         axera_timer tm("ocr vit (one call)");

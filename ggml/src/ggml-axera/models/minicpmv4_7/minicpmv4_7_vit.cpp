@@ -266,11 +266,11 @@ void minicpmv4_7_vit_full::bind_io() {
     outs.resize(k.info->nOutputSize);
     for (uint32_t i = 0; i < k.info->nInputSize; ++i) {
         const AX_ENGINE_IOMETA_T & m = k.info->pInputs[i];
-        in[i]                        = axera_io(io(m.pName), m.nSize);
+        in[i]                        = axera_io(io(m.pName.c_str()), m.nSize);
     }
     for (uint32_t i = 0; i < k.info->nOutputSize; ++i) {
         const AX_ENGINE_IOMETA_T & m = k.info->pOutputs[i];
-        outs[i]                      = axera_io(io(m.pName), m.nSize);
+        outs[i]                      = axera_io(io(m.pName.c_str()), m.nSize);
     }
     io_bound = true;
 }
